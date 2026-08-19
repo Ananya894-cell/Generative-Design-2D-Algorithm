@@ -3,6 +3,20 @@ import sys
 import tempfile
 from pathlib import Path
 import torch
+import numpy as np
+
+# Disable matplotlib hatching patterns globally to remove striped intersection lines
+import matplotlib.patches as patches
+_original_patch_init = patches.Patch.__init__
+def _new_patch_init(self, *args, **kwargs):
+    kwargs['hatch'] = None
+    _original_patch_init(self, *args, **kwargs)
+patches.Patch.__init__ = _new_patch_init
+
+_original_set_hatch = patches.Patch.set_hatch
+def _new_set_hatch(self, hatch):
+    return _original_set_hatch(self, None)
+patches.Patch.set_hatch = _new_set_hatch
 
 BASE_DIR = Path(__file__).parent
 sys.path.insert(0, str(BASE_DIR))
@@ -58,6 +72,147 @@ LAYOUT_KWARGS = {
 }
 
 FULL_PUZZLE_COVERAGE = 0.999
+
+# ---------------------------------------------------------------------------
+# Additional clean layout visualisation
+# ---------------------------------------------------------------------------
+def save_clean_scrap_layout(
+    result,
+    out_path: str,
+) -> None:
+    """
+    Save a clean, opaque view of a layout containing ONLY the final kept
+    scrap pieces.
+
+    This is a visualisation-only helper. It does not modify the layout,
+    placement, scoring, scale sweep, or any Phase 1-4 computation.
+
+    The target/silhouette polygon is intentionally NOT drawn, so the
+    light-blue target area and its boundary cannot appear in this image.
+    The exact final `intersection_with_target` geometry is used for each
+    scrap piece, which keeps the displayed pieces identical to the pieces
+    retained by the existing pipeline.
+    """
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        import matplotlib.cm as cm
+        from matplotlib.patches import PathPatch
+        from matplotlib.path import Path as MPath
+        from shapely.geometry import Polygon, MultiPolygon, GeometryCollection
+
+        def _add_polygon(ax, polygon, facecolor, edgecolor="k"):
+            if polygon is None or polygon.is_empty:
+                return
+
+            if isinstance(polygon, Polygon):
+                coords = list(polygon.exterior.coords)
+                if len(coords) < 3:
+                    return
+
+                codes = (
+                    [MPath.MOVETO]
+                    + [MPath.LINETO] * (len(coords) - 2)
+                    + [MPath.CLOSEPOLY]
+                )
+                ax.add_patch(
+                    PathPatch(
+                        MPath(coords, codes),
+                        facecolor=facecolor,
+                        edgecolor=edgecolor,
+                        linewidth=0.7,
+                        zorder=2,
+                    )
+                )
+
+                # Preserve holes in the polygon.
+                for interior in polygon.interiors:
+                    hole_coords = list(interior.coords)
+                    if len(hole_coords) < 3:
+                        continue
+                    hole_codes = (
+                        [MPath.MOVETO]
+                        + [MPath.LINETO] * (len(hole_coords) - 2)
+                        + [MPath.CLOSEPOLY]
+                    )
+                    ax.add_patch(
+                        PathPatch(
+                            MPath(hole_coords, hole_codes),
+                            facecolor="#f5f5f0",
+                            edgecolor=edgecolor,
+                            linewidth=0.5,
+                            zorder=3,
+                        )
+                    )
+                return
+
+            if isinstance(polygon, (MultiPolygon, GeometryCollection)):
+                for geom in polygon.geoms:
+                    _add_polygon(ax, geom, facecolor, edgecolor)
+
+        layout = result.layout
+        pieces = [
+            (pp, pp.intersection_with_target)
+            for pp in layout.placed_pieces
+            if pp.intersection_with_target is not None
+            and not pp.intersection_with_target.is_empty
+        ]
+
+        fig, ax = plt.subplots(figsize=(8, 7))
+        ax.set_aspect("equal")
+        ax.set_facecolor("#f5f5f0")
+
+        colors = cm.Set2(
+            np.linspace(0, 1, max(len(pieces), 1))
+        )
+
+        for i, (pp, polygon) in enumerate(pieces):
+            _add_polygon(
+                ax,
+                polygon,
+                facecolor=(*colors[i][:3], 1.0),
+                edgecolor="black",
+            )
+
+            # Keep the same piece identification used by the existing
+            # visualiser, but do not draw the target/silhouette.
+            cx, cy = polygon.centroid.coords[0]
+            ax.text(
+                cx,
+                cy,
+                pp.piece.piece_id.replace("_", "\n"),
+                ha="center",
+                va="center",
+                fontsize=6,
+                color="#222222",
+                zorder=5,
+            )
+
+        ax.set_title(
+            f"Scale {result.scale_factor:.0%} | "
+            f"Score {result.score:.4f} | "
+            f"Cuts {layout.total_cuts} | "
+            f"Coverage {layout.coverage_ratio * 100:.1f}%",
+            fontsize=10,
+        )
+
+        ax.autoscale_view()
+        ax.margins(0.05)
+        ax.set_axis_off()
+
+        plt.tight_layout()
+        plt.savefig(out_path, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+
+    except ImportError:
+        # Matplotlib is already required by the existing visualisers.
+        # Keep this helper non-fatal just like the existing visualisation code.
+        pass
+    except Exception as exc:
+        print(f"Clean scrap layout visualisation failed: {exc}")
+
+
 
 # ---------------------------------------------------------------------------
 # Final scale/layout selection
@@ -401,6 +556,26 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
             out_path=str(BASE_DIR / f"all_scales_layout_{idx+1}.png")
         )
 
+        # -------------------------------------------------------------
+        # Additional clean scrap-only images for every Top-3 scale.
+        # This is visualization only; no placement/fitness/pipeline
+        # behaviour is changed.
+        # -------------------------------------------------------------
+        for rank, top_result in enumerate(top_3_results_by_scale, start=1):
+            save_clean_scrap_layout(
+                top_result,
+                out_path=str(
+                    BASE_DIR
+                    / f"top3_clean_layout_{idx+1}_{rank}.png"
+                ),
+            )
+
+        # Clean version of the winning layout as well.
+        save_clean_scrap_layout(
+            best,
+            out_path=str(BASE_DIR / f"clean_layout_{idx+1}.png"),
+        )
+
         plot_score_curve(
             selector,
             out_path=str(BASE_DIR / f"score_curve_{idx+1}.png")
@@ -515,27 +690,6 @@ if results:
             f"Cuts: **{cuts}**"
         )
 
-    best_candidate_index = 0
-
-    for i in range(1, len(results)):
-
-        current_best = results[best_candidate_index][0]
-        candidate = results[i][0]
-
-        if deliverable_key(candidate) > deliverable_key(current_best):
-            best_candidate_index = i
-
-    overall_best = results[best_candidate_index][0]
-
-    st.info(
-        f"🏆 **BEST AMONG ALL CANDIDATES: "
-        f"Candidate {best_candidate_index + 1}**\n\n"
-        f"Coverage: **{overall_best.layout.coverage_ratio * 100:.1f}%** | "
-        f"Score: **{overall_best.score:.4f}** | "
-        f"Best Scale: **{overall_best.scale_factor * 100:.0f}%** | "
-        f"Cuts: **{overall_best.layout.total_cuts}**"
-    )
-
 else:
     if run_btn:
         st.warning("No valid candidate result was produced.")
@@ -548,6 +702,8 @@ sil_images = sorted(BASE_DIR.glob("silhouette_*.png"))
 cont_images = sorted(BASE_DIR.glob("contour_debug_*.png"))
 layout_images = sorted(BASE_DIR.glob("output_layout_*.png"))
 all_scale_images = sorted(BASE_DIR.glob("all_scales_layout_*.png"))
+top3_clean_images = sorted(BASE_DIR.glob("top3_clean_layout_*_*.png"))
+clean_layout_images = sorted(BASE_DIR.glob("clean_layout_*.png"))
 score_images = sorted(BASE_DIR.glob("score_curve_*.png"))
 
 for i in range(len(sil_images)):
@@ -571,15 +727,39 @@ for i in range(len(sil_images)):
             st.markdown("**Contour**")
             st.image(str(cont_images[i]))
 
-for i, img in enumerate(layout_images):
-
-    st.subheader(f"Layout {i+1}")
-    st.image(str(img))
-
+# ---------------------------------------------------------------------------
+# Top-3 scale results and side-by-side clean layout display
+# ---------------------------------------------------------------------------
 for i, img in enumerate(all_scale_images):
 
+    st.divider()
     st.subheader(f"Top 3 Scale Layouts {i+1}")
     st.image(str(img))
+
+    # Get the 3 individual scale clean layout images for this candidate
+    candidate_clean = sorted(
+        BASE_DIR.glob(f"top3_clean_layout_{i+1}_*.png")
+    )
+
+    if candidate_clean:
+        st.markdown(f"**Top 3 Scale Layouts {i+1} — Scrap Pieces Only**")
+        cols = st.columns(len(candidate_clean))
+        for rank, (col, clean_img) in enumerate(zip(cols, candidate_clean), start=1):
+            with col:
+                st.image(str(clean_img), use_container_width=True)
+
+# ---------------------------------------------------------------------------
+# Existing winning-layout outputs and clean winning layouts (with reduced size and ordered sequentially)
+# ---------------------------------------------------------------------------
+for i in range(max(len(layout_images), len(clean_layout_images))):
+    st.divider()
+    if i < len(layout_images):
+        st.subheader(f"Layout {i+1}")
+        st.image(str(layout_images[i]), width=600)
+    
+    if i < len(clean_layout_images):
+        st.subheader(f"Clean Layout {i+1} — Scrap Pieces Only")
+        st.image(str(clean_layout_images[i]), width=600)
 
 for i, img in enumerate(score_images):
 

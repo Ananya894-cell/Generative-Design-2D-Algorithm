@@ -130,7 +130,7 @@ MIN_COVERAGE_ABS = 1.0
 # Reject placements that keep only a tiny sliver of the landed scrap during
 # the normal pass. Near completion the rule is relaxed because the last
 # residual corner may legitimately require a small piece.
-MIN_PLACEMENT_EFFICIENCY = 0.85
+MIN_PLACEMENT_EFFICIENCY = 0.65
 
 # Preserved whole-piece/no-cut behaviour.
 WHOLE_PIECE_MIN_CONTAINMENT = 0.985
@@ -160,7 +160,7 @@ DEFAULT_ROTATIONS = [0, 45, 90, 135, 180, 225, 270, 315]
 
 # More anchors improve the fit for concave objects without turning the search
 # into an expensive continuous optimiser.
-_MAX_ANCHOR_POINTS = 4
+_MAX_ANCHOR_POINTS = 8
 # A few points from the scrap boundary are used as attachment anchors.
 # This makes the search behave more like geometric nesting while remaining fast.
 _MAX_PIECE_ANCHOR_POINTS = 2
@@ -339,6 +339,14 @@ class GreedyPlacementEngine:
         self.no_cut = no_cut
         self._offset_cache = {}
         self._rotated_cache = {}
+        # Performance caches for values derived only from an inventory piece
+        # and rotation. These are read-only during a Phase-3 run.
+        self._piece_anchor_cache = {}
+        self._piece_size_cache = {}
+        self._sorted_inventory = sorted(
+            self.inventory,
+            key=lambda p: (-float(p.area), str(p.piece_id)),
+        )
 
         # Performance cache: EnvironmentBounds.polygon constructs a fresh
         # Shapely polygon every time the property is accessed. Phase 3 calls
@@ -475,9 +483,22 @@ class GreedyPlacementEngine:
         )
         return best_layout
 
+    @staticmethod
+    def _clone_layout(layout: Layout) -> Layout:
+        """Create a cheap layout snapshot without deep-copying Shapely geometry.
+
+        During search, existing PlacedPiece objects are treated as immutable.
+        Each child only appends a newly-created PlacedPiece, so recursively
+        copying every Shapely geometry is unnecessary. The search tree and
+        placement semantics remain unchanged.
+        """
+        cloned = copy.copy(layout)
+        cloned.placed_pieces = list(layout.placed_pieces)
+        return cloned
+
     def _greedy_pass(self, initial_layout: Layout) -> Layout:
         """Run the original fast greedy pass unchanged in spirit."""
-        layout = copy.deepcopy(initial_layout)
+        layout = self._clone_layout(initial_layout)
         available = list(self.inventory)
         covered_union = None
         iteration = 0
@@ -560,7 +581,7 @@ class GreedyPlacementEngine:
         best_area = polygon_area_safe(best_layout.remaining_target)
 
         if current_area < best_area:
-            best_layout = copy.deepcopy(initial_layout)
+            best_layout = self._clone_layout(initial_layout)
 
         if (
             initial_layout.remaining_target is None
@@ -570,7 +591,7 @@ class GreedyPlacementEngine:
                 self._target_area * FULL_COVERAGE_TOLERANCE,
             )
         ):
-            return copy.deepcopy(initial_layout), nodes
+            return self._clone_layout(initial_layout), nodes
 
         if depth >= BACKTRACK_MAX_DEPTH or nodes >= BACKTRACK_MAX_NODES:
             return best_layout, nodes
@@ -605,7 +626,7 @@ class GreedyPlacementEngine:
 
             nodes += 1
 
-            child = copy.deepcopy(initial_layout)
+            child = self._clone_layout(initial_layout)
             placed = self._commit(cand)
             child.placed_pieces.append(placed)
 
@@ -746,15 +767,20 @@ class GreedyPlacementEngine:
         remaining_boundary = remaining.boundary
         prepared_remaining = prep(remaining)
 
-        # The area outside `remaining` but inside the target is already occupied
-        # by committed puzzle pieces. This is the geometric conditioning mask.
-        occupied = safe_difference(self.target_polygon, remaining)
-        has_previous_piece = occupied is not None and not occupied.is_empty
+        # `remaining` is always the target minus committed kept pieces. We only
+        # need to know whether a previous piece exists here; constructing
+        # target-minus-remaining with Shapely at every search node was redundant.
+        has_previous_piece = remaining_area < self._target_area - EPSILON
 
-        sorted_pieces = sorted(
-            available,
-            key=lambda p: (-float(p.area), str(p.piece_id)),
-        )
+        # Preserve the original area-descending order, but avoid sorting the
+        # inventory again at every backtracking node.
+        if len(available) == len(self._sorted_inventory):
+            sorted_pieces = self._sorted_inventory
+        else:
+            sorted_pieces = sorted(
+                available,
+                key=lambda p: (-float(p.area), str(p.piece_id)),
+            )
 
         near_completion = (
             remaining_area
@@ -1156,12 +1182,18 @@ class GreedyPlacementEngine:
             if remaining_area <= 0:
                 return None
 
-            rc = rotated.centroid
-            cx, cy = rc.x, rc.y
-
-            width = rotated.bounds[2] - rotated.bounds[0]
-            height = rotated.bounds[3] - rotated.bounds[1]
-            piece_size = max(width, height, 1.0)
+            cache_key = (str(piece.piece_id), float(angle))
+            cached_meta = self._piece_size_cache.get(cache_key)
+            if cached_meta is None:
+                rc = rotated.centroid
+                cx, cy = rc.x, rc.y
+                rb = rotated.bounds
+                width = rb[2] - rb[0]
+                height = rb[3] - rb[1]
+                piece_size = max(width, height, 1.0)
+                self._piece_size_cache[cache_key] = (cx, cy, piece_size)
+            else:
+                cx, cy, piece_size = cached_meta
 
             # Keep exploration compact for speed.
             step = max(8.0, min(24.0, piece_size * 0.16))
@@ -1174,9 +1206,14 @@ class GreedyPlacementEngine:
                 prepared_remaining = prep(remaining)
 
             # First try centroid alignment, then a few true boundary-point
-            # alignments.  Boundary alignment is the critical Tangram/nesting
-            # improvement.
-            piece_anchors = [(cx, cy)] + self._sample_piece_anchor_points(rotated)
+            # alignments. Cache these because the same piece/rotation is evaluated
+            # against many target anchors and, during backtracking, many states.
+            piece_anchors = self._piece_anchor_cache.get(cache_key)
+            if piece_anchors is None:
+                piece_anchors = tuple(
+                    [(cx, cy)] + self._sample_piece_anchor_points(rotated)
+                )
+                self._piece_anchor_cache[cache_key] = piece_anchors
 
             # In cut mode each candidate is already generated by aligning a
             # centre or a real scrap vertex to a target anchor. Repeating five
@@ -1227,17 +1264,8 @@ class GreedyPlacementEngine:
                     if placed is None or placed.is_empty:
                         continue
 
-                    # HARD C2: reject a source scrap that lands on top of an
-                    # already committed scrap inside the target.
-                    physical_overlap = self._in_target_overlap_with_previous(
-                        placed, remaining
-                    )
-                    if physical_overlap > PLACEMENT_OVERLAP_TOLERANCE:
-                        continue
-
                     # The residual target is the authoritative no-overlap mask.
-                    # This fast prepared check avoids costly overlay work for
-                    # translations that cannot contribute any target area.
+                    # Test this cheap prepared predicate before any overlay work.
                     if not prepared_remaining.intersects(placed):
                         continue
 
@@ -1246,7 +1274,17 @@ class GreedyPlacementEngine:
                     # and saves most of the work for interior placements.
                     if prepared_remaining.contains(placed):
                         intersection = placed
+                        # If the whole landed footprint is inside `remaining`, it
+                        # cannot overlap any previously kept in-target material.
                     else:
+                        # HARD C2 is needed only for candidates that cross the
+                        # residual boundary, because their full landed scrap can
+                        # extend into already occupied target material.
+                        physical_overlap = self._in_target_overlap_with_previous(
+                            placed, remaining
+                        )
+                        if physical_overlap > PLACEMENT_OVERLAP_TOLERANCE:
+                            continue
                         intersection = quick_intersection(placed, remaining)
                     if intersection is None or intersection.is_empty:
                         continue
@@ -1437,7 +1475,7 @@ class GreedyPlacementEngine:
         This is especially important for star-shaped / concave silhouettes:
         after a large scrap is trimmed, several independent notches can remain.
         """
-        max_rounds = max(1, len(available) * 2)
+        max_rounds = max(1, len(available) * 4)
         round_no = 0
         sorted_available = sorted(
             available,
@@ -1512,9 +1550,10 @@ class GreedyPlacementEngine:
                     pass
 
                 anchors = self._dedupe_points(anchors)
+                available_ids = {str(p.piece_id) for p in available}
 
                 for piece in sorted_available:
-                    if piece not in available:
+                    if str(piece.piece_id) not in available_ids:
                         continue
                     for angle in self.rotations:
                         rotated = self._get_rotated(piece, angle)

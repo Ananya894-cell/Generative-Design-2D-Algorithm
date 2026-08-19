@@ -1,30 +1,96 @@
 {
   "piece_id": "scrap_batch_01_scrap_5",
-  "rotation_degrees": 315,
-  "position_dx": -416.587,
-  "position_dy": 151.576,
-  "covered_area_world": 9.656,
-  "covered_area_cm2": 0.0107,
-  "waste_area_world": 12901.361,
-  "waste_area_cm2": 14.3348,
-  "num_cuts": 1,
-  "total_cut_length_world": 6.453,
-  "total_cut_length_cm": 0.2151,
+  "rotation_degrees": 225,
+  "position_dx": -273.299,
+  "position_dy": 152.194,
+  "covered_area_world": 10764.556,
+  "covered_area_cm2": 11.9606,
+  "waste_area_world": 993.457,
+  "waste_area_cm2": 1.1038,
+  "num_cuts": 3,
+  "total_cut_length_world": 269.888,
+  "total_cut_length_cm": 8.9963,
   "cuts": [
     {
       "cut_index": 0,
-      "length_world": 6.4532,
-      "length_cm": 0.2151,
-      "is_straight": true,
-      "num_vertices": 2,
+      "length_world": 60.2113,
+      "length_cm": 2.007,
+      "is_straight": false,
+      "num_vertices": 4,
       "coordinates_world": [
         [
-          220.864,
-          290.001
+          216.893,
+          197.393
         ],
         [
-          221.266,
-          296.442
+          207.676,
+          215.56
+        ],
+        [
+          227.178,
+          248.34
+        ],
+        [
+          225.807,
+          249.34
+        ]
+      ]
+    },
+    {
+      "cut_index": 1,
+      "length_world": 115.2522,
+      "length_cm": 3.8417,
+      "is_straight": false,
+      "num_vertices": 6,
+      "coordinates_world": [
+        [
+          263.591,
+          315.549
+        ],
+        [
+          297.718,
+          274.066
+        ],
+        [
+          288.174,
+          322.199
+        ],
+        [
+          290.068,
+          317.745
+        ],
+        [
+          292.841,
+          311.225
+        ],
+        [
+          293.053,
+          310.727
+        ]
+      ]
+    },
+    {
+      "cut_index": 2,
+      "length_world": 94.4244,
+      "length_cm": 3.1475,
+      "is_straight": false,
+      "num_vertices": 4,
+      "coordinates_world": [
+        [
+          338.514,
+          152.32
+        ],
+        [
+          328.423,
+          150.0
+        ],
+        [
+          306.432,
+          193.568
+        ],
+        [
+          286.3,
+          164.613
         ]
       ]
     }
