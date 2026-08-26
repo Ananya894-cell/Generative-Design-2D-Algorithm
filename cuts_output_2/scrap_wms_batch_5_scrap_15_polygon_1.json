@@ -1,0 +1,14 @@
+{
+  "piece_id": "scrap_wms_batch_5_scrap_15_polygon_1",
+  "rotation_degrees": 270,
+  "position_dx": -600.585,
+  "position_dy": 214.068,
+  "covered_area_world": 15785.601,
+  "covered_area_cm2": 17.5396,
+  "waste_area_world": 0.0,
+  "waste_area_cm2": 0.0,
+  "num_cuts": 0,
+  "total_cut_length_world": 0,
+  "total_cut_length_cm": 0.0,
+  "cuts": []
+}

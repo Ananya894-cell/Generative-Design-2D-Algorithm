@@ -44,6 +44,7 @@ from phase4_fitness import (
 )
 from conversational_ai import chat_with_ai
 from cad_export import DXFExporter
+from scrap_wms_integration.database_bridge import load_inventory_pieces as load_wms_inventory_pieces
 
 
 @st.cache_resource(show_spinner="Loading SDXL-Turbo model (first run only)…")
@@ -267,6 +268,12 @@ if "pending_generation_prompt" in st.session_state:
 with st.sidebar:
     st.header("Configuration")
 
+    inventory_source = st.radio(
+        "Inventory source",
+        ["Existing JSON inventory", "ScrapWMS database"],
+        index=0,
+    )
+
     mode = st.radio("Input mode",
                     ["Existing image", "SDXL-Turbo", "SDXL (full)"],)
 
@@ -419,6 +426,17 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
     status = st.status("Running pipeline…", expanded=True)
     exported_dxf_paths = []
 
+    # Load ScrapWMS inventory once per pipeline run when that source is selected.
+    # The existing JSON/built-in inventory path is unchanged.
+    wms_inventory = None
+    if inventory_source == "ScrapWMS database":
+        status.write("Loading ScrapWMS inventory…")
+        wms_inventory = load_wms_inventory_pieces()
+        if not wms_inventory:
+            st.error("No valid available ScrapWMS scrap polygons were found in the database.")
+            return None
+        st.info(f"Loaded {len(wms_inventory)} valid ScrapWMS scrap pieces.")
+
     # ── Phase 1 ──────────────────────────────────────────────────────────
     status.write("Phase 1 — silhouette extraction…")
 
@@ -506,7 +524,10 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
 
         target_norm = normalize_polygon(target_poly, BOUNDS)
 
-        inventory = load_inventory_from_folder(bounds=BOUNDS) or build_inventory()
+        if inventory_source == "ScrapWMS database":
+            inventory = list(wms_inventory)
+        else:
+            inventory = load_inventory_from_folder(bounds=BOUNDS) or build_inventory()
 
         optimizer = MultiScaleOptimizer(
             inventory=inventory,

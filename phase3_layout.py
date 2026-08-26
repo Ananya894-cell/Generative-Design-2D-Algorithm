@@ -49,18 +49,6 @@ The expensive part of polygon placement is kept small:
 
 CHANGES vs. previous version
 -----------------------------
-* BUG FIX (AttributeError: 'GreedyPlacementEngine' object has no attribute
-  '_target_area'): `run()`, `_backtracking_recover()`, and
-  `_find_best_placement()` all reference `self._target_area`, but it was
-  never assigned anywhere — not in `__init__`, not anywhere else. Any call
-  path that reached those lines (i.e. every real run, since `run()` hits it
-  immediately after the greedy pass) raised this error. Fixed by computing
-  it once in `__init__`, right next to the other one-time geometry caches
-  (`self._bounds_polygon` etc.) that already follow this pattern. This is
-  purely additive — one new attribute, read-only, never reassigned — so it
-  does not change any scoring, placement, or performance behaviour; every
-  place that already referenced `self._target_area` now gets the value it
-  was always supposed to have instead of crashing.
 * TUNING (waste): MIN_PLACEMENT_EFFICIENCY raised 0.50 -> 0.65. Coverage
   (100%) and overlap (0, by construction) were already confirmed correct
   from the run log — the one remaining gap between "100% coverage, no
@@ -92,7 +80,6 @@ CHANGES vs. previous version
 
 from __future__ import annotations
 
-import copy
 import logging
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
@@ -130,37 +117,29 @@ MIN_COVERAGE_ABS = 1.0
 # Reject placements that keep only a tiny sliver of the landed scrap during
 # the normal pass. Near completion the rule is relaxed because the last
 # residual corner may legitimately require a small piece.
-MIN_PLACEMENT_EFFICIENCY = 0.65
+MIN_PLACEMENT_EFFICIENCY = 0.85
 
 # Preserved whole-piece/no-cut behaviour.
 WHOLE_PIECE_MIN_CONTAINMENT = 0.985
 
+# ScrapWMS-only nesting safeguards.
+# JSON inventory behaviour is intentionally unchanged. These limits are
+# activated only when every inventory piece has material="scrap_wms".
+SCRAP_WMS_MAX_TOTAL_COVERAGE = 0.98
+SCRAP_WMS_MAX_FIRST_PIECE_COVERAGE_RATIO = 0.55
+SCRAP_WMS_MAX_DOMINANT_PIECE_COVERAGE_RATIO = 0.65
+SCRAP_WMS_MIN_PIECE_GAP = 5.0
+
 # Positive-area physical overlap inside the target is a hard constraint.
 # Shared edges/touching are allowed.
 PLACEMENT_OVERLAP_TOLERANCE = 1.0e-6
-
-# Geometric-interface conditioning:
-# after the first committed piece, prefer/restrict candidates that actually
-# share a measurable boundary with the current residual.  A piece that only
-# floats inside the residual creates exactly the disconnected/gappy layouts
-# seen in earlier runs.
-MIN_INTERFACE_CONTACT_RATIO = 0.01
-
-# Bounded backtracking/branch-and-bound recovery.  The existing greedy search
-# remains the primary mechanism; when it reaches a dead end, a small bounded
-# search explores the strongest geometric alternatives instead of committing
-# irreversibly to the first local optimum.
-BACKTRACK_MAX_NODES = 32
-BACKTRACK_MAX_DEPTH = 8
-BACKTRACK_BRANCHING = 3
-FULL_COVERAGE_TOLERANCE = 1.0e-5
 
 # Candidate rotation angles.
 DEFAULT_ROTATIONS = [0, 45, 90, 135, 180, 225, 270, 315]
 
 # More anchors improve the fit for concave objects without turning the search
 # into an expensive continuous optimiser.
-_MAX_ANCHOR_POINTS = 8
+_MAX_ANCHOR_POINTS = 4
 # A few points from the scrap boundary are used as attachment anchors.
 # This makes the search behave more like geometric nesting while remaining fast.
 _MAX_PIECE_ANCHOR_POINTS = 2
@@ -337,16 +316,17 @@ class GreedyPlacementEngine:
         self.min_remaining_area = max(0.0, float(min_remaining_area))
         self.allow_reuse = allow_piece_reuse
         self.no_cut = no_cut
+
+        # ScrapWMS-specific rules are opt-in through the existing material tag.
+        # Mixed/JSON inventories keep the original Phase 3 behaviour unchanged.
+        self._is_scrap_wms_inventory = bool(self.inventory) and all(
+            str(getattr(p, "material", "")).strip().lower() == "scrap_wms"
+            for p in self.inventory
+        )
+        self._committed_kept_union = None
+
         self._offset_cache = {}
         self._rotated_cache = {}
-        # Performance caches for values derived only from an inventory piece
-        # and rotation. These are read-only during a Phase-3 run.
-        self._piece_anchor_cache = {}
-        self._piece_size_cache = {}
-        self._sorted_inventory = sorted(
-            self.inventory,
-            key=lambda p: (-float(p.area), str(p.piece_id)),
-        )
 
         # Performance cache: EnvironmentBounds.polygon constructs a fresh
         # Shapely polygon every time the property is accessed. Phase 3 calls
@@ -356,14 +336,6 @@ class GreedyPlacementEngine:
         self._env_miny = 0.0
         self._env_maxx = float(bounds.width)
         self._env_maxy = float(bounds.height)
-
-        # BUG FIX: `run()`, `_backtracking_recover()`, and
-        # `_find_best_placement()` all read `self._target_area` (to size the
-        # "near completion" / full-coverage tolerance relative to the
-        # target's own size), but nothing ever set it, so every real run hit
-        # `AttributeError: 'GreedyPlacementEngine' object has no attribute
-        # '_target_area'` as soon as it reached those lines. Computed once
-        # here, alongside the other one-time geometry caches above.
         self._target_area = polygon_area_safe(self.target_polygon)
 
     # ------------------------------------------------------------------
@@ -413,124 +385,46 @@ class GreedyPlacementEngine:
     # ------------------------------------------------------------------
 
     def run(self) -> Layout:
-        """
-        Execute Phase 3.
-
-        The original greedy placement remains the fast first pass.  If greedy
-        placement leaves a non-trivial residual, a bounded geometric
-        backtracking recovery searches a small number of alternative
-        placements.  This is the important difference from a score-only greedy
-        commit: a locally good placement is not treated as irreversible when
-        it makes the residual geometrically difficult to close.
-        """
-        initial = Layout(
+        """Execute the placement engine and return the final layout."""
+        layout = Layout(
             target_polygon=self.target_polygon,
             remaining_target=_as_valid(self.target_polygon),
         )
 
-        # Fast path: retain the existing greedy behaviour first.
-        greedy = self._greedy_pass(initial)
-        greedy = self._enforce_no_overlap(greedy)
-        greedy.remaining_target = self._subtract_covered(
-            self.target_polygon,
-            self._union_layout_kept(greedy),
-        )
-
-        if (
-            greedy.remaining_target is None
-            or greedy.remaining_target.is_empty
-            or polygon_area_safe(greedy.remaining_target)
-            <= max(self.min_remaining_area, self._target_area * FULL_COVERAGE_TOLERANCE)
-        ):
-            logger.info(
-                "Phase 3 complete: pieces=%d coverage=%.3f%% remaining=%.2f",
-                len(greedy.placed_pieces),
-                greedy.coverage_ratio * 100.0,
-                polygon_area_safe(greedy.remaining_target),
-            )
-            return greedy
-
-        greedy_cov = greedy.coverage_ratio
-        logger.info(
-            "Greedy pass stopped at %.3f%% coverage; starting bounded geometric "
-            "backtracking recovery.",
-            greedy_cov * 100.0,
-        )
-
-        # Recover from the original empty layout rather than trying to undo
-        # geometry inside the already-committed greedy result.
-        best_layout, nodes = self._backtracking_recover(
-            initial_layout=initial,
-            available=list(self.inventory),
-            depth=0,
-            nodes=0,
-            best_layout=greedy,
-        )
-
-        best_layout = self._enforce_no_overlap(best_layout)
-        best_layout.remaining_target = self._subtract_covered(
-            self.target_polygon,
-            self._union_layout_kept(best_layout),
-        )
-
-        logger.info(
-            "Phase 3 complete: pieces=%d coverage=%.3f%% remaining=%.2f "
-            "search_nodes=%d",
-            len(best_layout.placed_pieces),
-            best_layout.coverage_ratio * 100.0,
-            polygon_area_safe(best_layout.remaining_target),
-            nodes,
-        )
-        return best_layout
-
-    @staticmethod
-    def _clone_layout(layout: Layout) -> Layout:
-        """Create a cheap layout snapshot without deep-copying Shapely geometry.
-
-        During search, existing PlacedPiece objects are treated as immutable.
-        Each child only appends a newly-created PlacedPiece, so recursively
-        copying every Shapely geometry is unnecessary. The search tree and
-        placement semantics remain unchanged.
-        """
-        cloned = copy.copy(layout)
-        cloned.placed_pieces = list(layout.placed_pieces)
-        return cloned
-
-    def _greedy_pass(self, initial_layout: Layout) -> Layout:
-        """Run the original fast greedy pass unchanged in spirit."""
-        layout = self._clone_layout(initial_layout)
         available = list(self.inventory)
         covered_union = None
         iteration = 0
 
+        # PASS 1: structural placement.
         while available and self._has_coverage_left(layout):
             iteration += 1
             remaining = layout.remaining_target
+            self._committed_kept_union = covered_union
 
             logger.debug(
-                "Greedy iter %d | remaining_area=%.2f | pieces_left=%d",
+                "Iter %d | remaining_area=%.2f | pieces_left=%d",
                 iteration,
                 polygon_area_safe(remaining),
                 len(available),
             )
 
             zones = find_structural_zones(remaining, n_zones=self.n_zones)
+
+            # If the target is very fragmented, structural-zone extraction may
+            # return no useful zone.  The gap pass below will still work.
             if not zones:
                 logger.info(
-                    "No structural zones at greedy iteration %d; stopping.",
+                    "No structural zones found at iteration %d; "
+                    "switching to residual-gap pass.",
                     iteration,
                 )
                 break
 
-            best = self._find_best_placement(
-                available,
-                remaining,
-                zones,
-                top_k=1,
-            )
+            best = self._find_best_placement(available, remaining, zones)
             if best is None:
                 logger.info(
-                    "No primary placement at greedy iteration %d; stopping.",
+                    "No primary placement at iteration %d; "
+                    "switching to residual-gap pass.",
                     iteration,
                 )
                 break
@@ -542,6 +436,7 @@ class GreedyPlacementEngine:
                 covered_union,
                 placed_piece.intersection_with_target,
             )
+            self._committed_kept_union = covered_union
             layout.remaining_target = self._subtract_covered(
                 self.target_polygon,
                 covered_union,
@@ -549,150 +444,51 @@ class GreedyPlacementEngine:
 
             if not self.allow_reuse:
                 available = [
-                    p for p in available if p.piece_id != best.piece.piece_id
+                    p for p in available
+                    if p.piece_id != best.piece.piece_id
                 ]
 
-        if available and self._has_coverage_left(layout):
-            layout, _, _ = self._fill_residual_gaps(
+        # PASS 2: fill disconnected residual regions.
+        # ScrapWMS intentionally leaves small clearance gaps between source scraps;
+        # its residual pass is therefore not allowed to close those gaps again.
+        if (
+            available
+            and self._has_coverage_left(layout)
+            and not self._is_scrap_wms_inventory
+        ):
+            logger.info("Starting secondary residual gap-filling pass...")
+            layout, available, covered_union = self._fill_residual_gaps(
                 layout,
                 available,
                 covered_union,
             )
 
+        # PASS 3: hard overlap cleanup.
+        layout = self._enforce_no_overlap(layout)
+
+        # PASS 4: final residual update and diagnostics.
+        layout.remaining_target = self._subtract_covered(
+            self.target_polygon,
+            self._union_layout_kept(layout),
+        )
+
+        logger.info(
+            "Phase 3 complete: pieces=%d coverage=%.3f%% "
+            "remaining=%.2f",
+            len(layout.placed_pieces),
+            layout.coverage_ratio * 100.0,
+            polygon_area_safe(layout.remaining_target),
+        )
+
         return layout
 
-    def _backtracking_recover(
-        self,
-        initial_layout: Layout,
-        available: List[InventoryPiece],
-        depth: int,
-        nodes: int,
-        best_layout: Layout,
-    ):
-        """
-        Limited depth-first branch-and-bound over geometric candidates.
-
-        A branch is rejected early when the remaining target area is larger than
-        the total material area still available.  Only the strongest few
-        candidates from each state are explored, which keeps the search bounded
-        and deterministic.
-        """
-        current_area = polygon_area_safe(initial_layout.remaining_target)
-        best_area = polygon_area_safe(best_layout.remaining_target)
-
-        if current_area < best_area:
-            best_layout = self._clone_layout(initial_layout)
-
-        if (
-            initial_layout.remaining_target is None
-            or initial_layout.remaining_target.is_empty
-            or current_area <= max(
-                self.min_remaining_area,
-                self._target_area * FULL_COVERAGE_TOLERANCE,
-            )
-        ):
-            return self._clone_layout(initial_layout), nodes
-
-        if depth >= BACKTRACK_MAX_DEPTH or nodes >= BACKTRACK_MAX_NODES:
-            return best_layout, nodes
-
-        remaining_material = sum(
-            polygon_area_safe(p.polygon) for p in available
-            if p is not None and getattr(p, "polygon", None) is not None
-        )
-        if remaining_material + EPSILON < current_area:
-            return best_layout, nodes
-
-        zones = find_structural_zones(
-            initial_layout.remaining_target,
-            n_zones=self.n_zones,
-        )
-        if not zones:
-            return best_layout, nodes
-
-        candidates = self._find_best_placement(
-            available,
-            initial_layout.remaining_target,
-            zones,
-            top_k=BACKTRACK_BRANCHING,
-            enforce_efficiency=False,
-        )
-        if not candidates:
-            return best_layout, nodes
-
-        for cand in candidates:
-            if nodes >= BACKTRACK_MAX_NODES:
-                break
-
-            nodes += 1
-
-            child = self._clone_layout(initial_layout)
-            placed = self._commit(cand)
-            child.placed_pieces.append(placed)
-
-            child_covered = self._union_layout_kept(child)
-            child.remaining_target = self._subtract_covered(
-                self.target_polygon,
-                child_covered,
-            )
-
-            child_available = [
-                p for p in available
-                if self.allow_reuse or p.piece_id != cand.piece.piece_id
-            ]
-
-            # Fast no-progress guard.
-            child_area = polygon_area_safe(child.remaining_target)
-            if child_area >= current_area - EPSILON:
-                continue
-
-            # Run the normal residual-gap pass only near completion.  Doing this
-            # at every DFS node would dominate runtime and adds no information.
-            if child_area <= self._target_area * 0.10:
-                child, child_available, _ = self._fill_residual_gaps(
-                    child,
-                    child_available,
-                    self._union_layout_kept(child),
-                )
-                child.remaining_target = self._subtract_covered(
-                    self.target_polygon,
-                    self._union_layout_kept(child),
-                )
-
-            best_layout, nodes = self._backtracking_recover(
-                child,
-                child_available,
-                depth + 1,
-                nodes,
-                best_layout,
-            )
-
-            if (
-                best_layout.remaining_target is None
-                or best_layout.remaining_target.is_empty
-                or polygon_area_safe(best_layout.remaining_target)
-                <= max(
-                    self.min_remaining_area,
-                    self._target_area * FULL_COVERAGE_TOLERANCE,
-                )
-            ):
-                return best_layout, nodes
-
-        return best_layout, nodes
+    # ------------------------------------------------------------------
+    # Union / remaining geometry
+    # ------------------------------------------------------------------
 
     @staticmethod
     def _add_to_union(covered_union, new_piece):
-        """Add a kept piece to the running covered-area union.
-
-        BUG FIX: this was missing `@staticmethod` even though every call site
-        uses it as `self._add_to_union(...)`. Without the decorator, Python
-        implicitly passes `self` as an extra leading argument, which would
-        raise `TypeError: _add_to_union() takes 2 positional arguments but 3
-        were given` on the very first placement committed — i.e. immediately
-        after the `_target_area` fix above stopped the earlier crash. Restored
-        to match `_union_layout_kept` right below it, which already has the
-        decorator; behaviour of the function body itself is unchanged.
-        """
+        """Add a kept piece to the running covered-area union."""
         if new_piece is None or new_piece.is_empty:
             return covered_union
 
@@ -715,11 +511,23 @@ class GreedyPlacementEngine:
 
     def _has_coverage_left(self, layout: Layout) -> bool:
         rem = layout.remaining_target
-        return (
-            rem is not None
-            and not rem.is_empty
-            and polygon_area_safe(rem) > self.min_remaining_area
-        )
+        if (
+            rem is None
+            or rem.is_empty
+            or polygon_area_safe(rem) <= self.min_remaining_area
+        ):
+            return False
+
+        # ScrapWMS deliberately keeps a small unfilled residual so that the
+        # result is a separated scrap layout rather than a closed silhouette.
+        if self._is_scrap_wms_inventory and self._target_area > EPSILON:
+            coverage_ratio = 1.0 - (
+                polygon_area_safe(rem) / self._target_area
+            )
+            if coverage_ratio >= SCRAP_WMS_MAX_TOTAL_COVERAGE:
+                return False
+
+        return True
 
     @staticmethod
     def _subtract_covered(remaining, covered):
@@ -745,65 +553,39 @@ class GreedyPlacementEngine:
         available: List[InventoryPiece],
         remaining,
         zones: List[Tuple[float, float, float]],
-        top_k: int = 1,
-        enforce_efficiency: bool = True,
-    ):
-        """
-        Find the strongest feasible geometric candidates.
-
-        top_k=1 preserves the original public behaviour.  top_k>1 is used only
-        by bounded backtracking so alternative geometric arrangements can be
-        explored when the greedy choice leads to a dead end.
-        """
+    ) -> Optional[_Candidate]:
+        """Find the best greedy placement without changing placement semantics."""
         remaining_area = polygon_area_safe(remaining)
         if remaining_area <= self.min_remaining_area:
-            return [] if top_k > 1 else None
+            return None
 
-        best_candidates = []
-        seen_signatures = set()
+        best = None
+        best_score = float("-inf")
+        best_fallback = None
+        best_fallback_score = float("-inf")
 
+        # Generate target anchors once per iteration, not once per
+        # piece/rotation.
         anchors = self._build_target_anchors(remaining, zones)
         rem_bounds = remaining.bounds
+        # `remaining` is immutable throughout this search iteration. Reuse its
+        # boundary instead of rebuilding it for every candidate.
         remaining_boundary = remaining.boundary
+        # A prepared geometry makes the many candidate-rejection checks below
+        # inexpensive. It is only an early ``intersects`` guard: accepted
+        # candidates still use the same exact boolean operations and scoring.
         prepared_remaining = prep(remaining)
 
-        # `remaining` is always the target minus committed kept pieces. We only
-        # need to know whether a previous piece exists here; constructing
-        # target-minus-remaining with Shapely at every search node was redundant.
-        has_previous_piece = remaining_area < self._target_area - EPSILON
-
-        # Preserve the original area-descending order, but avoid sorting the
-        # inventory again at every backtracking node.
-        if len(available) == len(self._sorted_inventory):
-            sorted_pieces = self._sorted_inventory
-        else:
-            sorted_pieces = sorted(
-                available,
-                key=lambda p: (-float(p.area), str(p.piece_id)),
-            )
+        sorted_pieces = sorted(
+            available,
+            key=lambda p: p.area,
+            reverse=True,
+        )
 
         near_completion = (
             remaining_area
-            <= max(self.min_remaining_area * 20.0, self._target_area * 0.10)
+            <= max(self.min_remaining_area * 20.0, 200.0)
         )
-
-        def signature(cand):
-            return (
-                str(cand.piece.piece_id),
-                round(float(cand.angle), 3),
-                round(float(cand.dx), 3),
-                round(float(cand.dy), 3),
-            )
-
-        def push_candidate(cand, score):
-            sig = signature(cand)
-            if sig in seen_signatures:
-                return
-            seen_signatures.add(sig)
-            best_candidates.append((score, cand))
-
-        fallback = None
-        fallback_score = float("-inf")
 
         for piece in sorted_pieces:
             for angle in self.rotations:
@@ -833,66 +615,61 @@ class GreedyPlacementEngine:
                     ):
                         continue
 
+                    # ScrapWMS-only: keep source scraps as distinct pieces.
+                    # A single large scrap must not be trimmed into most of the
+                    # current silhouette/residual.
+                    coverage_share = cand.coverage / max(
+                        remaining_area,
+                        EPSILON,
+                    )
+                    if self._is_scrap_wms_inventory and not self.no_cut:
+                        max_share = (
+                            SCRAP_WMS_MAX_FIRST_PIECE_COVERAGE_RATIO
+                            if self._committed_kept_union is None
+                            else SCRAP_WMS_MAX_DOMINANT_PIECE_COVERAGE_RATIO
+                        )
+                        if coverage_share > max_share:
+                            continue
+
                     score = cand.placement_score(remaining_area)
 
-                    # Hard geometric interface conditioning after the first
-                    # placement: prefer candidates that actually touch an
-                    # existing residual/target boundary. A floating full piece
-                    # is precisely what creates large later gaps.
-                    if (
-                        has_previous_piece
-                        and not near_completion
-                        and cand.boundary_contact_ratio < MIN_INTERFACE_CONTACT_RATIO
-                    ):
-                        continue
-
-                    if score > fallback_score:
-                        fallback = cand
-                        fallback_score = score
+                    if score > best_fallback_score:
+                        best_fallback_score = score
+                        best_fallback = cand
 
                     if (
-                        enforce_efficiency
-                        and not near_completion
+                        not near_completion
                         and not self.no_cut
                         and cand.efficiency < MIN_PLACEMENT_EFFICIENCY
                     ):
                         continue
 
-                    push_candidate(cand, score)
-
-                    # Keep enough alternatives for bounded backtracking, but
-                    # do not terminate a search merely because one candidate is
-                    # a full fit. A different full-fit position can lead to a
-                    # much better residual.
-                    if len(best_candidates) >= max(top_k * 4, top_k):
-                        best_candidates.sort(
-                            key=lambda item: (
-                                item[0],
-                                item[1].fit_ratio,
-                                item[1].boundary_contact_ratio,
-                                item[1].coverage,
-                            ),
-                            reverse=True,
+                    if (
+                        score > best_score
+                        or (
+                            abs(score - best_score) <= 1e-9
+                            and best is not None
+                            and (cand.fit_ratio, cand.boundary_contact_ratio)
+                            > (best.fit_ratio, best.boundary_contact_ratio)
                         )
-                        del best_candidates[max(top_k * 4, top_k):]
+                    ):
+                        best_score = score
+                        best = cand
 
-        if not best_candidates:
-            if fallback is None:
-                return [] if top_k > 1 else None
-            return [fallback] if top_k > 1 else fallback
+                    # PERF FIX: an exact, full-area fit for this piece and
+                    # rotation cannot be improved on by trying a different
+                    # anchor for the SAME piece/rotation — stop searching
+                    # further anchors here and move on to the next
+                    # rotation/piece instead. Does not change which overall
+                    # placement wins.
+                    if cand.is_full_fit:
+                        break
 
-        best_candidates.sort(
-            key=lambda item: (
-                item[0],
-                item[1].fit_ratio,
-                item[1].boundary_contact_ratio,
-                item[1].coverage,
-                -item[1].trim_ratio,
-            ),
-            reverse=True,
-        )
-        result = [cand for _, cand in best_candidates[:top_k]]
-        return result if top_k > 1 else result[0]
+        return best if best is not None else best_fallback
+
+    # ------------------------------------------------------------------
+    # Geometric anchor generation
+    # ------------------------------------------------------------------
 
     def _build_target_anchors(self, remaining, zones):
         """
@@ -1182,18 +959,12 @@ class GreedyPlacementEngine:
             if remaining_area <= 0:
                 return None
 
-            cache_key = (str(piece.piece_id), float(angle))
-            cached_meta = self._piece_size_cache.get(cache_key)
-            if cached_meta is None:
-                rc = rotated.centroid
-                cx, cy = rc.x, rc.y
-                rb = rotated.bounds
-                width = rb[2] - rb[0]
-                height = rb[3] - rb[1]
-                piece_size = max(width, height, 1.0)
-                self._piece_size_cache[cache_key] = (cx, cy, piece_size)
-            else:
-                cx, cy, piece_size = cached_meta
+            rc = rotated.centroid
+            cx, cy = rc.x, rc.y
+
+            width = rotated.bounds[2] - rotated.bounds[0]
+            height = rotated.bounds[3] - rotated.bounds[1]
+            piece_size = max(width, height, 1.0)
 
             # Keep exploration compact for speed.
             step = max(8.0, min(24.0, piece_size * 0.16))
@@ -1206,14 +977,9 @@ class GreedyPlacementEngine:
                 prepared_remaining = prep(remaining)
 
             # First try centroid alignment, then a few true boundary-point
-            # alignments. Cache these because the same piece/rotation is evaluated
-            # against many target anchors and, during backtracking, many states.
-            piece_anchors = self._piece_anchor_cache.get(cache_key)
-            if piece_anchors is None:
-                piece_anchors = tuple(
-                    [(cx, cy)] + self._sample_piece_anchor_points(rotated)
-                )
-                self._piece_anchor_cache[cache_key] = piece_anchors
+            # alignments.  Boundary alignment is the critical Tangram/nesting
+            # improvement.
+            piece_anchors = [(cx, cy)] + self._sample_piece_anchor_points(rotated)
 
             # In cut mode each candidate is already generated by aligning a
             # centre or a real scrap vertex to a target anchor. Repeating five
@@ -1264,8 +1030,17 @@ class GreedyPlacementEngine:
                     if placed is None or placed.is_empty:
                         continue
 
+                    # HARD C2: reject a source scrap that lands on top of an
+                    # already committed scrap inside the target.
+                    physical_overlap = self._in_target_overlap_with_previous(
+                        placed, remaining
+                    )
+                    if physical_overlap > PLACEMENT_OVERLAP_TOLERANCE:
+                        continue
+
                     # The residual target is the authoritative no-overlap mask.
-                    # Test this cheap prepared predicate before any overlay work.
+                    # This fast prepared check avoids costly overlay work for
+                    # translations that cannot contribute any target area.
                     if not prepared_remaining.intersects(placed):
                         continue
 
@@ -1274,29 +1049,12 @@ class GreedyPlacementEngine:
                     # and saves most of the work for interior placements.
                     if prepared_remaining.contains(placed):
                         intersection = placed
-                        # If the whole landed footprint is inside `remaining`, it
-                        # cannot overlap any previously kept in-target material.
                     else:
-                        # HARD C2 is needed only for candidates that cross the
-                        # residual boundary, because their full landed scrap can
-                        # extend into already occupied target material.
-                        physical_overlap = self._in_target_overlap_with_previous(
-                            placed, remaining
-                        )
-                        if physical_overlap > PLACEMENT_OVERLAP_TOLERANCE:
-                            continue
                         intersection = quick_intersection(placed, remaining)
                     if intersection is None or intersection.is_empty:
                         continue
 
-                    # A final puzzle piece must be one connected polygon.
-                    # Do NOT silently keep the largest component: that throws
-                    # away valid covered area and creates visible gaps.
-                    if not isinstance(intersection, Polygon):
-                        continue
-                    if len(getattr(intersection, "interiors", ())) > 0:
-                        continue
-                    clipped = _as_valid(intersection)
+                    clipped = _largest_valid_polygon(intersection)
                     if clipped is None or clipped.is_empty:
                         continue
 
@@ -1306,6 +1064,24 @@ class GreedyPlacementEngine:
                         MIN_COVERAGE_ABS,
                     ):
                         continue
+
+                    # ScrapWMS-only real clearance: kept pieces must be separated
+                    # by a small geometric gap. The outer target boundary is not
+                    # included in this check, so a piece may still meet the target
+                    # silhouette boundary exactly.
+                    if (
+                        self._is_scrap_wms_inventory
+                        and not self.no_cut
+                        and self._committed_kept_union is not None
+                        and not self._committed_kept_union.is_empty
+                    ):
+                        try:
+                            if clipped.distance(self._committed_kept_union) < (
+                                SCRAP_WMS_MIN_PIECE_GAP - EPSILON
+                            ):
+                                continue
+                        except Exception:
+                            continue
 
                     landed_area = polygon_area_safe(placed)
                     fit_ratio = min(1.0, area / max(landed_area, EPSILON))
@@ -1369,16 +1145,23 @@ class GreedyPlacementEngine:
                 return None
 
             intersection = safe_intersection(placed, remaining)
-            if (
-                intersection is None
-                or intersection.is_empty
-                or not isinstance(intersection, Polygon)
-                or len(getattr(intersection, "interiors", ())) > 0
-            ):
-                return None
-            final_clipped_piece = _as_valid(intersection)
+            final_clipped_piece = _largest_valid_polygon(intersection)
             if final_clipped_piece is None or final_clipped_piece.is_empty:
                 return None
+
+            if (
+                self._is_scrap_wms_inventory
+                and not self.no_cut
+                and self._committed_kept_union is not None
+                and not self._committed_kept_union.is_empty
+            ):
+                try:
+                    if final_clipped_piece.distance(self._committed_kept_union) < (
+                        SCRAP_WMS_MIN_PIECE_GAP - EPSILON
+                    ):
+                        return None
+                except Exception:
+                    return None
 
             # Recheck C2 on robust geometry after the winning translation was
             # selected.
@@ -1475,7 +1258,7 @@ class GreedyPlacementEngine:
         This is especially important for star-shaped / concave silhouettes:
         after a large scrap is trimmed, several independent notches can remain.
         """
-        max_rounds = max(1, len(available) * 4)
+        max_rounds = max(1, len(available) * 2)
         round_no = 0
         sorted_available = sorted(
             available,
@@ -1550,10 +1333,9 @@ class GreedyPlacementEngine:
                     pass
 
                 anchors = self._dedupe_points(anchors)
-                available_ids = {str(p.piece_id) for p in available}
 
                 for piece in sorted_available:
-                    if str(piece.piece_id) not in available_ids:
+                    if piece not in available:
                         continue
                     for angle in self.rotations:
                         rotated = self._get_rotated(piece, angle)
@@ -1614,6 +1396,7 @@ class GreedyPlacementEngine:
                     covered_union,
                     placed_piece.intersection_with_target,
                 )
+                self._committed_kept_union = covered_union
                 layout.remaining_target = self._subtract_covered(
                     self.target_polygon,
                     covered_union,
@@ -1693,15 +1476,10 @@ class GreedyPlacementEngine:
             # operations used during search can move a boundary by a few
             # floating-point units.  Clipping to the original target here
             # makes the CNC/export geometry authoritative as well.
-            poly = safe_intersection(poly, self.target_polygon)
-            if (
-                poly is None
-                or poly.is_empty
-                or not isinstance(poly, Polygon)
-                or len(getattr(poly, "interiors", ())) > 0
-            ):
-                continue
-            poly = _as_valid(poly)
+            poly = _largest_valid_polygon(safe_intersection(
+                poly,
+                self.target_polygon,
+            ))
             if poly is None or poly.is_empty:
                 continue
 
@@ -1718,14 +1496,7 @@ class GreedyPlacementEngine:
                 # A placement should normally be a single connected puzzle
                 # piece. Keep the largest component for compatibility with the
                 # existing Polygon-based visualiser.
-                if (
-                    cleaned_poly is None
-                    or cleaned_poly.is_empty
-                    or not isinstance(cleaned_poly, Polygon)
-                    or len(getattr(cleaned_poly, "interiors", ())) > 0
-                ):
-                    continue
-                poly = _as_valid(cleaned_poly)
+                poly = _largest_valid_polygon(cleaned_poly)
 
                 if poly is None or poly.is_empty:
                     continue

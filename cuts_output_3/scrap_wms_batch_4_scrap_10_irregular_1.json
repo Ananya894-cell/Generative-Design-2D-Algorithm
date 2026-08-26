@@ -1,0 +1,48 @@
+{
+  "piece_id": "scrap_wms_batch_4_scrap_10_irregular_1",
+  "rotation_degrees": 315,
+  "position_dx": -727.653,
+  "position_dy": -181.654,
+  "covered_area_world": 1634.742,
+  "covered_area_cm2": 1.8164,
+  "waste_area_world": 32824.592,
+  "waste_area_cm2": 36.4718,
+  "num_cuts": 1,
+  "total_cut_length_world": 139.867,
+  "total_cut_length_cm": 4.6622,
+  "cuts": [
+    {
+      "cut_index": 0,
+      "length_world": 139.8675,
+      "length_cm": 4.6622,
+      "is_straight": false,
+      "num_vertices": 6,
+      "coordinates_world": [
+        [
+          275.572,
+          177.889
+        ],
+        [
+          268.595,
+          164.05
+        ],
+        [
+          242.975,
+          170.248
+        ],
+        [
+          226.446,
+          151.24
+        ],
+        [
+          237.603,
+          177.273
+        ],
+        [
+          219.165,
+          217.77
+        ]
+      ]
+    }
+  ]
+}

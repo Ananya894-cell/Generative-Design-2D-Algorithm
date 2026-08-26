@@ -1,34 +1,84 @@
 {
   "piece_id": "scrap_batch_01_scrap_1",
   "rotation_degrees": 180,
-  "position_dx": -263.952,
-  "position_dy": 321.564,
-  "covered_area_world": 323.239,
-  "covered_area_cm2": 0.3592,
-  "waste_area_world": 5328.246,
-  "waste_area_cm2": 5.9203,
-  "num_cuts": 1,
-  "total_cut_length_world": 33.236,
-  "total_cut_length_cm": 1.1079,
+  "position_dx": -281.665,
+  "position_dy": 279.6,
+  "covered_area_world": 3061.035,
+  "covered_area_cm2": 3.4012,
+  "waste_area_world": 2510.088,
+  "waste_area_cm2": 2.789,
+  "num_cuts": 3,
+  "total_cut_length_world": 205.943,
+  "total_cut_length_cm": 6.8648,
   "cuts": [
     {
       "cut_index": 0,
-      "length_world": 33.2359,
-      "length_cm": 1.1079,
+      "length_world": 72.245,
+      "length_cm": 2.4082,
       "is_straight": false,
       "num_vertices": 3,
       "coordinates_world": [
         [
-          231.944,
-          339.769
+          214.758,
+          279.515
         ],
         [
-          246.444,
-          337.029
+          232.819,
+          288.767
         ],
         [
-          258.376,
-          322.919
+          213.108,
+          336.834
+        ]
+      ]
+    },
+    {
+      "cut_index": 1,
+      "length_world": 114.7681,
+      "length_cm": 3.8256,
+      "is_straight": false,
+      "num_vertices": 5,
+      "coordinates_world": [
+        [
+          212.819,
+          346.877
+        ],
+        [
+          247.357,
+          325.771
+        ],
+        [
+          253.084,
+          342.07
+        ],
+        [
+          270.705,
+          312.555
+        ],
+        [
+          290.219,
+          324.034
+        ]
+      ]
+    },
+    {
+      "cut_index": 2,
+      "length_world": 18.9303,
+      "length_cm": 0.631,
+      "is_straight": false,
+      "num_vertices": 3,
+      "coordinates_world": [
+        [
+          290.755,
+          299.226
+        ],
+        [
+          284.921,
+          289.906
+        ],
+        [
+          280.712,
+          283.18
         ]
       ]
     }

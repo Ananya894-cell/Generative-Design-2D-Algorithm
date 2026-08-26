@@ -1,0 +1,36 @@
+{
+  "piece_id": "scrap_wms_batch_1_scrap_3_triangle_1",
+  "rotation_degrees": 45,
+  "position_dx": -421.174,
+  "position_dy": -136.236,
+  "covered_area_world": 477.197,
+  "covered_area_cm2": 0.5302,
+  "waste_area_world": 40473.562,
+  "waste_area_cm2": 44.9706,
+  "num_cuts": 1,
+  "total_cut_length_world": 44.171,
+  "total_cut_length_cm": 1.4724,
+  "cuts": [
+    {
+      "cut_index": 0,
+      "length_world": 44.1709,
+      "length_cm": 1.4724,
+      "is_straight": false,
+      "num_vertices": 3,
+      "coordinates_world": [
+        [
+          406.87,
+          221.109
+        ],
+        [
+          412.427,
+          198.63
+        ],
+        [
+          399.186,
+          182.31
+        ]
+      ]
+    }
+  ]
+}
