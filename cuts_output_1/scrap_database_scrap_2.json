@@ -1,34 +1,88 @@
 {
   "piece_id": "scrap_database_scrap_2",
-  "rotation_degrees": 90,
-  "position_dx": 194.952,
-  "position_dy": 342.188,
-  "covered_area_world": 345.132,
-  "covered_area_cm2": 0.3835,
-  "waste_area_world": 16467.574,
-  "waste_area_cm2": 18.2973,
-  "num_cuts": 1,
-  "total_cut_length_world": 59.72,
-  "total_cut_length_cm": 1.9907,
+  "rotation_degrees": 180,
+  "position_dx": 200.173,
+  "position_dy": 170.775,
+  "covered_area_world": 16265.648,
+  "covered_area_cm2": 18.0729,
+  "waste_area_world": 410.071,
+  "waste_area_cm2": 0.4556,
+  "num_cuts": 3,
+  "total_cut_length_world": 305.043,
+  "total_cut_length_cm": 10.1681,
   "cuts": [
     {
       "cut_index": 0,
-      "length_world": 59.7195,
-      "length_cm": 1.9907,
+      "length_world": 57.0781,
+      "length_cm": 1.9026,
       "is_straight": false,
       "num_vertices": 3,
       "coordinates_world": [
         [
-          230.707,
-          360.615
+          400.614,
+          124.324
         ],
         [
-          271.197,
-          375.0
+          385.135,
+          166.339
         ],
         [
-          272.104,
-          358.274
+          372.836,
+          166.652
+        ]
+      ]
+    },
+    {
+      "cut_index": 1,
+      "length_world": 61.3714,
+      "length_cm": 2.0457,
+      "is_straight": false,
+      "num_vertices": 6,
+      "coordinates_world": [
+        [
+          282.972,
+          175.601
+        ],
+        [
+          305.455,
+          186.067
+        ],
+        [
+          312.162,
+          189.189
+        ],
+        [
+          312.162,
+          189.189
+        ],
+        [
+          290.571,
+          186.153
+        ],
+        [
+          283.273,
+          185.127
+        ]
+      ]
+    },
+    {
+      "cut_index": 2,
+      "length_world": 186.5937,
+      "length_cm": 6.2198,
+      "is_straight": false,
+      "num_vertices": 3,
+      "coordinates_world": [
+        [
+          408.828,
+          310.143
+        ],
+        [
+          409.459,
+          310.074
+        ],
+        [
+          400.614,
+          124.325
         ]
       ]
     }

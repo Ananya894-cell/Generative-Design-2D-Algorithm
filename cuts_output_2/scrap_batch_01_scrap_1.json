@@ -1,84 +1,47 @@
 {
   "piece_id": "scrap_batch_01_scrap_1",
-  "rotation_degrees": 180,
-  "position_dx": -281.665,
-  "position_dy": 279.6,
-  "covered_area_world": 3061.035,
-  "covered_area_cm2": 3.4012,
-  "waste_area_world": 2510.088,
-  "waste_area_cm2": 2.789,
-  "num_cuts": 3,
-  "total_cut_length_world": 205.943,
-  "total_cut_length_cm": 6.8648,
+  "rotation_degrees": 45,
+  "position_dx": -150.617,
+  "position_dy": 146.629,
+  "covered_area_world": 5224.608,
+  "covered_area_cm2": 5.8051,
+  "waste_area_world": 426.877,
+  "waste_area_cm2": 0.4743,
+  "num_cuts": 2,
+  "total_cut_length_world": 57.89,
+  "total_cut_length_cm": 1.9297,
   "cuts": [
     {
       "cut_index": 0,
-      "length_world": 72.245,
-      "length_cm": 2.4082,
-      "is_straight": false,
-      "num_vertices": 3,
+      "length_world": 34.3105,
+      "length_cm": 1.1437,
+      "is_straight": true,
+      "num_vertices": 2,
       "coordinates_world": [
         [
-          214.758,
-          279.515
+          417.39,
+          205.845
         ],
         [
-          232.819,
-          288.767
-        ],
-        [
-          213.108,
-          336.834
+          419.967,
+          171.632
         ]
       ]
     },
     {
       "cut_index": 1,
-      "length_world": 114.7681,
-      "length_cm": 3.8256,
-      "is_straight": false,
-      "num_vertices": 5,
+      "length_world": 23.5796,
+      "length_cm": 0.786,
+      "is_straight": true,
+      "num_vertices": 2,
       "coordinates_world": [
         [
-          212.819,
-          346.877
+          394.183,
+          142.837
         ],
         [
-          247.357,
-          325.771
-        ],
-        [
-          253.084,
-          342.07
-        ],
-        [
-          270.705,
-          312.555
-        ],
-        [
-          290.219,
-          324.034
-        ]
-      ]
-    },
-    {
-      "cut_index": 2,
-      "length_world": 18.9303,
-      "length_cm": 0.631,
-      "is_straight": false,
-      "num_vertices": 3,
-      "coordinates_world": [
-        [
-          290.755,
-          299.226
-        ],
-        [
-          284.921,
-          289.906
-        ],
-        [
-          280.712,
-          283.18
+          370.651,
+          144.328
         ]
       ]
     }

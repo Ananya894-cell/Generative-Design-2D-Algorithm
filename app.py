@@ -1,6 +1,7 @@
 import os
 import sys
 import tempfile
+import importlib.util
 from pathlib import Path
 import torch
 import numpy as np
@@ -44,7 +45,131 @@ from phase4_fitness import (
 )
 from conversational_ai import chat_with_ai
 from cad_export import DXFExporter
+from cad_validation import validate_dxf
 from scrap_wms_integration.database_bridge import load_inventory_pieces as load_wms_inventory_pieces
+
+
+# ---------------------------------------------------------------------------
+# ScrapWMS integration
+# ---------------------------------------------------------------------------
+# Her project remains separate from this project.  The CV pipeline is loaded
+# lazily only when the user actually presses "Process Scrap Image".
+SCRAP_WMS_ROOT = Path(r"C:\IISC_ScrapWMS\IISC project")
+
+
+@st.cache_resource(show_spinner=False)
+def _load_scrap_wms_pipeline():
+    """Load her pipeline without requiring Pylance/VS Code to resolve it.
+
+    Her pipeline imports marker_detector, scrap_detector, database, and
+    semantic_database from her own project directory.  We temporarily add
+    her project directory to sys.path while importing the module, then keep
+    the loaded module cached.  This has no effect on the normal pipeline path.
+    """
+    pipeline_path = SCRAP_WMS_ROOT / "pipeline.py"
+    if not pipeline_path.exists():
+        raise FileNotFoundError(
+            f"ScrapWMS pipeline.py was not found:\n{pipeline_path}"
+        )
+
+    root_str = str(SCRAP_WMS_ROOT)
+    added_path = False
+    if root_str not in sys.path:
+        sys.path.insert(0, root_str)
+        added_path = True
+
+    try:
+        module_name = "_scrap_wms_pipeline"
+        existing = sys.modules.get(module_name)
+        if existing is not None:
+            return existing
+
+        spec = importlib.util.spec_from_file_location(
+            module_name,
+            str(pipeline_path),
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError(
+                f"Could not create an import specification for {pipeline_path}"
+            )
+
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        if added_path:
+            try:
+                sys.path.remove(root_str)
+            except ValueError:
+                pass
+
+
+def _process_scrapwms_capture(uploaded_image, batch_number: int) -> bool:
+    """Run her existing CV pipeline on one uploaded/captured image."""
+    if uploaded_image is None:
+        st.error("Please upload or capture a ScrapWMS image.")
+        return False
+
+    SCRAP_WMS_ROOT.mkdir(parents=True, exist_ok=True)
+    capture_dir = SCRAP_WMS_ROOT / "temp_captures"
+    capture_dir.mkdir(parents=True, exist_ok=True)
+
+    suffix = Path(getattr(uploaded_image, "name", "") or "").suffix or ".png"
+    capture_path = capture_dir / f"batch_{batch_number}_capture{suffix}"
+
+    try:
+        capture_path.write_bytes(uploaded_image.getvalue())
+    except Exception as exc:
+        st.error(f"Could not save the ScrapWMS image: {exc}")
+        return False
+
+    cv2 = None
+    previous_cwd = Path.cwd()
+
+    try:
+        # Import OpenCV only for this optional ScrapWMS action.
+        import cv2
+
+        pipeline_module = _load_scrap_wms_pipeline()
+        image = cv2.imread(str(capture_path))
+
+        if image is None:
+            st.error("ScrapWMS could not read the captured/uploaded image.")
+            return False
+
+        os.chdir(SCRAP_WMS_ROOT)
+        success = bool(
+            pipeline_module.process_batch(
+                image=image,
+                batch_number=int(batch_number),
+                capture_path=str(capture_path),
+            )
+        )
+
+        if success:
+            st.success(
+                f"ScrapWMS batch {batch_number} processed successfully."
+            )
+            st.info(
+                "The detected scrap pieces were saved to the ScrapWMS database. "
+                "Select 'ScrapWMS database' as the inventory source and run the "
+                "Generative Design pipeline."
+            )
+        else:
+            st.error(
+                f"ScrapWMS batch {batch_number} could not be processed. "
+                "Check that the required marker is visible in the image."
+            )
+
+        return success
+
+    except Exception as exc:
+        st.error(f"ScrapWMS processing error: {exc}")
+        return False
+
+    finally:
+        os.chdir(previous_cwd)
 
 
 @st.cache_resource(show_spinner="Loading SDXL-Turbo model (first run only)…")
@@ -61,6 +186,162 @@ def _load_sdxl_pipeline():
 
 # ---------------------------------------------------------------------------
 st.set_page_config(page_title="Generative Design 2D", layout="wide", page_icon="🏠")
+# ---------------------------------------------------------------------------
+# AI Design Assistant UI styling
+# Visual-only changes: no pipeline, optimizer, database, or model behaviour
+# is changed.
+# ---------------------------------------------------------------------------
+st.markdown(
+    """
+    <style>
+    .ai-assistant-shell {
+        margin-top: 8px;
+        margin-bottom: 16px;
+    }
+
+    .ai-assistant-title {
+        font-size: 2rem;
+        font-weight: 750;
+        letter-spacing: -0.02em;
+        margin-bottom: 5px;
+    }
+
+    .ai-assistant-subtitle {
+        color: #a9b0bd;
+        font-size: 0.95rem;
+        margin-bottom: 14px;
+    }
+
+    .design-prompt-card {
+        padding: 13px 16px;
+        border-radius: 15px;
+        border: 1px solid rgba(255,255,255,0.10);
+        background: linear-gradient(
+            135deg,
+            rgba(255,255,255,0.055),
+            rgba(255,255,255,0.018)
+        );
+        margin: 0 0 12px 0;
+    }
+
+    .design-prompt-title {
+        font-size: 0.98rem;
+        font-weight: 700;
+        margin-bottom: 3px;
+    }
+
+    .design-prompt-help {
+        color: #a9b0bd;
+        font-size: 0.88rem;
+    }
+
+    [data-testid="stChatMessage"] {
+        border-radius: 17px;
+        padding: 12px 16px;
+        margin: 7px 0;
+        border: 1px solid rgba(255,255,255,0.065);
+        box-shadow: 0 5px 16px rgba(0,0,0,0.10);
+    }
+
+    [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
+        background: linear-gradient(
+            135deg,
+            rgba(59,130,246,0.12),
+            rgba(59,130,246,0.035)
+        );
+    }
+
+    [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarAssistant"]) {
+        background: linear-gradient(
+            135deg,
+            rgba(139,92,246,0.105),
+            rgba(99,102,241,0.035)
+        );
+    }
+
+    .final-prompt-card {
+        margin: 10px 0 14px 0;
+        padding: 14px 16px;
+        border-radius: 15px;
+        background: linear-gradient(
+            135deg,
+            rgba(34,197,94,0.10),
+            rgba(16,185,129,0.035)
+        );
+        border: 1px solid rgba(34,197,94,0.18);
+    }
+
+    .final-prompt-title {
+        font-size: 1rem;
+        font-weight: 700;
+        margin-bottom: 3px;
+    }
+
+    .final-prompt-caption {
+        color: #a9b0bd;
+        font-size: 0.88rem;
+    }
+
+    [data-testid="stChatInput"] {
+        border-radius: 18px;
+        border: 1px solid rgba(139,92,246,0.48);
+        background: linear-gradient(
+            135deg,
+            rgba(139,92,246,0.16),
+            rgba(59,130,246,0.055)
+        );
+        box-shadow:
+            0 0 0 1px rgba(139,92,246,0.08),
+            0 8px 24px rgba(0,0,0,0.16);
+        padding: 3px;
+    }
+
+    [data-testid="stChatInput"] textarea {
+        font-size: 0.98rem;
+        padding-left: 14px;
+        padding-right: 12px;
+    }
+
+    [data-testid="stChatInput"] textarea::placeholder {
+        color: #c5cad4;
+        opacity: 1;
+    }
+
+    [data-testid="stChatInput"] textarea {
+        font-size: 0.96rem;
+        padding-left: 14px;
+        padding-right: 12px;
+    }
+
+    [data-testid="stChatInput"] textarea::placeholder {
+        color: #b7becb;
+        opacity: 1;
+    }
+
+    .dxf-validation-card {
+        padding: 15px 17px;
+        border-radius: 15px;
+        border: 1px solid rgba(255,255,255,0.09);
+        background: rgba(255,255,255,0.035);
+        margin: 10px 0 14px 0;
+    }
+
+    .dxf-validation-title {
+        font-size: 1rem;
+        font-weight: 700;
+        margin-bottom: 8px;
+    }
+
+    .dxf-validation-note {
+        color: #a9b0bd;
+        font-size: 0.85rem;
+        margin-top: 8px;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
 st.title("Generative Design 2D")
 st.caption("Optimal scrap material placement on a target silhouette.")
 
@@ -216,6 +497,72 @@ def save_clean_scrap_layout(
 
 
 # ---------------------------------------------------------------------------
+# CAD/DXF validation display
+# ---------------------------------------------------------------------------
+def show_dxf_validation(dxf_path: Path) -> None:
+    """
+    Display the read-only DXF validation result in the browser.
+
+    This does not modify the DXF or any Phase 1-4 result.
+    """
+    try:
+        validation = validate_dxf(dxf_path)
+
+        st.markdown(
+            """
+            <div class="dxf-validation-card">
+                <div class="dxf-validation-title">
+                    🛠️ CAD / DXF Validation
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        profile_count = int(validation.get("profile_count", 0))
+        min_clearance = validation.get("minimum_clearance")
+
+        metric_cols = st.columns(4)
+
+        with metric_cols[0]:
+            st.metric("Status", "PASS" if validation["valid"] else "CHECK")
+
+        with metric_cols[1]:
+            st.metric("Profiles", profile_count)
+
+        with metric_cols[2]:
+            open_profiles = int(validation.get("open_profiles", 0))
+            st.metric("Open Profiles", open_profiles)
+
+        with metric_cols[3]:
+            duplicate_edges = int(validation.get("duplicate_edges", 0))
+            st.metric("Duplicate Edges", duplicate_edges)
+
+        if min_clearance is not None:
+            st.caption(
+                f"Minimum piece clearance found: {float(min_clearance):.6f} "
+                "world units."
+            )
+
+        messages = validation.get("messages", [])
+
+        if validation["valid"]:
+            st.success(
+                "DXF validation passed: profiles are closed and valid, "
+                "no duplicate edges were found, and the piece-clearance "
+                "check passed."
+            )
+        else:
+            st.warning("DXF validation found geometry issues.")
+            for message in messages:
+                st.write(f"• {message}")
+
+    except Exception as exc:
+        # Validation must never alter the existing export/run behaviour.
+        st.info(f"DXF validation could not be displayed: {exc}")
+
+
+# ---------------------------------------------------------------------------
 # Final scale/layout selection
 # ---------------------------------------------------------------------------
 # A deliverable must be a puzzle partition before it can compete to be the
@@ -274,6 +621,47 @@ with st.sidebar:
         index=0,
     )
 
+    scrapwms_image = None
+    scrapwms_batch_number = None
+    process_scrapwms_btn = False
+
+    if inventory_source == "ScrapWMS database":
+        st.divider()
+        st.subheader("ScrapWMS")
+
+        scrapwms_input_mode = st.radio(
+            "Scrap image input",
+            ["Upload image", "Camera"],
+            index=0,
+            key="scrapwms_input_mode",
+        )
+
+        if scrapwms_input_mode == "Upload image":
+            scrapwms_image = st.file_uploader(
+                "Upload scrap image",
+                type=["jpg", "jpeg", "png", "webp"],
+                key="scrapwms_upload",
+            )
+        else:
+            scrapwms_image = st.camera_input(
+                "Capture scrap image",
+                key="scrapwms_camera",
+            )
+
+        scrapwms_batch_number = st.number_input(
+            "Batch number",
+            min_value=1,
+            step=1,
+            value=1,
+            key="scrapwms_batch_number",
+        )
+
+        process_scrapwms_btn = st.button(
+            "Process Scrap Image",
+            type="secondary",
+            key="process_scrapwms",
+        )
+
     mode = st.radio("Input mode",
                     ["Existing image", "SDXL-Turbo", "SDXL (full)"],)
 
@@ -329,11 +717,36 @@ with st.sidebar:
     # Fixed argument error for Streamlit button width compatibility
     run_btn = st.button("Run Pipeline", type="primary")
 
+# Process ScrapWMS CV input as a separate optional action.
+# It does not alter the normal Generative Design run path.
+if process_scrapwms_btn:
+    _process_scrapwms_capture(
+        scrapwms_image,
+        int(scrapwms_batch_number),
+    )
+
 # ---------------------------------------------------------------------------
 # Conversational AI
 # ---------------------------------------------------------------------------
 
-st.subheader("AI Design Assistant")
+st.markdown(
+    """
+    <div class="ai-assistant-shell">
+        <div class="ai-assistant-title">AI Design Assistant</div>
+        <div class="ai-assistant-subtitle">
+            Describe the object you want to create and refine it step by step.
+        </div>
+        <div class="design-prompt-card">
+            <div class="design-prompt-title">✨ Describe your object</div>
+            <div class="design-prompt-help">
+                Start with the object name, then add any shape, style, or
+                design details you want below.
+            </div>
+        </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
 # Store conversation
 if "chat_messages" not in st.session_state:
@@ -346,7 +759,9 @@ if "final_design_prompt" not in st.session_state:
 
 # Display previous conversation
 for message in st.session_state.chat_messages:
-    with st.chat_message(message["role"]):
+    avatar = "👤" if message["role"] == "user" else "🤖"
+
+    with st.chat_message(message["role"], avatar=avatar):
 
         if (
             message["role"] == "assistant"
@@ -356,9 +771,20 @@ for message in st.session_state.chat_messages:
                 "FINAL_PROMPT:", "", 1
             ).strip()
 
-            st.success("Design requirements collected.")
-            st.markdown("**Final generation prompt:**")
-            st.write(final_text)
+            st.markdown(
+                """
+                <div class="final-prompt-card">
+                    <div class="final-prompt-title">
+                        ✨ Design requirements collected
+                    </div>
+                    <div class="final-prompt-caption">
+                        Final generation prompt
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            st.code(final_text, language="text")
 
         else:
             st.write(message["content"])
@@ -366,7 +792,7 @@ for message in st.session_state.chat_messages:
 
 # User chat input
 user_message = st.chat_input(
-    "Describe what you want to design..."
+    "✨ Describe your object or design…"
 )
 
 
@@ -379,7 +805,7 @@ if user_message:
         }
     )
 
-    with st.chat_message("user"):
+    with st.chat_message("user", avatar="👤"):
         st.write(user_message)
 
     try:
@@ -413,7 +839,7 @@ if user_message:
                 }
             )
 
-            with st.chat_message("assistant"):
+            with st.chat_message("assistant", avatar="🤖"):
                 st.write(ai_reply)
 
     except Exception as e:
@@ -674,25 +1100,6 @@ if run_btn:
 results = st.session_state.get("pipeline_results", None)
 
 if results:
-    st.subheader("Exported DXF files")
-
-    persisted_dxf_paths = st.session_state.get(
-        "exported_dxf_paths", []
-    )
-
-    for dxf_path in persisted_dxf_paths:
-
-        if not dxf_path.exists():
-            continue
-
-        st.download_button(
-            f"Download {dxf_path.name}",
-            data=dxf_path.read_bytes(),
-            file_name=dxf_path.name,
-            mime="application/dxf",
-            key=f"persist_{dxf_path.name}",
-            on_click="ignore"
-        )
 
     for idx, result in enumerate(results):
 
@@ -710,6 +1117,24 @@ if results:
             f"Best Scale: **{scale:.0f}%** | "
             f"Cuts: **{cuts}**"
         )
+
+        # Keep each candidate's validation immediately with its own DXF.
+        candidate_dxf = BASE_DIR / f"best_layout_{idx + 1}.dxf"
+
+        if candidate_dxf.exists():
+            st.markdown(
+                f"**Candidate {idx + 1} — CAD / DXF Validation**"
+            )
+            show_dxf_validation(candidate_dxf)
+
+            st.download_button(
+                f"Download Candidate {idx + 1} DXF",
+                data=candidate_dxf.read_bytes(),
+                file_name=candidate_dxf.name,
+                mime="application/dxf",
+                key=f"candidate_dxf_{idx + 1}",
+                on_click="ignore",
+            )
 
 else:
     if run_btn:
@@ -755,7 +1180,7 @@ for i, img in enumerate(all_scale_images):
 
     st.divider()
     st.subheader(f"Top 3 Scale Layouts {i+1}")
-    st.image(str(img))
+    st.image(str(img), width=1120)
 
     # Get the 3 individual scale clean layout images for this candidate
     candidate_clean = sorted(
@@ -767,7 +1192,7 @@ for i, img in enumerate(all_scale_images):
         cols = st.columns(len(candidate_clean))
         for rank, (col, clean_img) in enumerate(zip(cols, candidate_clean), start=1):
             with col:
-                st.image(str(clean_img), use_container_width=True)
+                st.image(str(clean_img), width="stretch")
 
 # ---------------------------------------------------------------------------
 # Existing winning-layout outputs and clean winning layouts (with reduced size and ordered sequentially)
@@ -776,11 +1201,11 @@ for i in range(max(len(layout_images), len(clean_layout_images))):
     st.divider()
     if i < len(layout_images):
         st.subheader(f"Layout {i+1}")
-        st.image(str(layout_images[i]), width=600)
+        st.image(str(layout_images[i]), width=660)
     
     if i < len(clean_layout_images):
         st.subheader(f"Clean Layout {i+1} — Scrap Pieces Only")
-        st.image(str(clean_layout_images[i]), width=600)
+        st.image(str(clean_layout_images[i]), width=480)
 
 for i, img in enumerate(score_images):
 

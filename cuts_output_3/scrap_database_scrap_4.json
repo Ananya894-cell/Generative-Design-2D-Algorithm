@@ -1,34 +1,63 @@
 {
   "piece_id": "scrap_database_scrap_4",
   "rotation_degrees": 270,
-  "position_dx": 259.453,
-  "position_dy": 98.261,
-  "covered_area_world": 466.193,
-  "covered_area_cm2": 0.518,
-  "waste_area_world": 9469.721,
-  "waste_area_cm2": 10.5219,
-  "num_cuts": 1,
-  "total_cut_length_world": 65.49,
-  "total_cut_length_cm": 2.183,
+  "position_dx": 118.168,
+  "position_dy": 120.346,
+  "covered_area_world": 2421.82,
+  "covered_area_cm2": 2.6909,
+  "waste_area_world": 5343.597,
+  "waste_area_cm2": 5.9373,
+  "num_cuts": 2,
+  "total_cut_length_world": 281.505,
+  "total_cut_length_cm": 9.3835,
   "cuts": [
     {
       "cut_index": 0,
-      "length_world": 65.4896,
-      "length_cm": 2.183,
+      "length_world": 210.6113,
+      "length_cm": 7.0204,
       "is_straight": false,
-      "num_vertices": 3,
+      "num_vertices": 6,
       "coordinates_world": [
         [
-          389.308,
-          144.566
+          308.268,
+          130.216
         ],
         [
-          413.522,
-          113.208
+          302.784,
+          206.497
         ],
         [
-          388.328,
-          107.329
+          302.784,
+          206.497
+        ],
+        [
+          287.471,
+          157.773
+        ],
+        [
+          278.422,
+          210.673
+        ],
+        [
+          249.282,
+          214.507
+        ]
+      ]
+    },
+    {
+      "cut_index": 1,
+      "length_world": 70.8937,
+      "length_cm": 2.3631,
+      "is_straight": true,
+      "num_vertices": 2,
+      "coordinates_world": [
+        [
+          324.72,
+          205.397
+        ],
+        [
+          315.202,
+          135.145
         ]
       ]
     }

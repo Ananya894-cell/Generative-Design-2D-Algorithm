@@ -4,10 +4,16 @@ import ezdxf
 from shapely.geometry import Polygon, MultiPolygon
 from shapely.validation import make_valid
 
+from cad_validation import validate_dxf
+
 
 class DXFExporter:
     """
     Export polygons or a complete Layout to a DXF file.
+
+    The existing export behaviour is preserved. After the DXF is written,
+    a read-only CAD validation pass checks the exported geometry and reports
+    any issues. Validation does not change the exported geometry.
     """
 
     def __init__(self, filename="best_layout.dxf"):
@@ -67,9 +73,27 @@ class DXFExporter:
                 "OBJECT"
             )
 
+        # Preserve the existing export step exactly.
         doc.saveas(str(output_path))
 
         print(f"DXF saved successfully -> {output_path.resolve()}")
+
+        # -------------------------------------------------
+        # CAD/DXF validation (read-only)
+        # -------------------------------------------------
+        try:
+            validation = validate_dxf(output_path)
+
+            if validation["valid"]:
+                print("DXF validation: PASS")
+            else:
+                print("DXF validation: WARNINGS/ERRORS")
+                for message in validation["messages"]:
+                    print(f"  - {message}")
+
+        except Exception as exc:
+            # Validation must never stop the existing export workflow.
+            print(f"DXF validation skipped: {exc}")
 
         return str(output_path)
 
