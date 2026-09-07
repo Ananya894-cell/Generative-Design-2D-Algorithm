@@ -904,8 +904,7 @@ def request_repair_question(messages):
     second request asking the model for a clean object-specific
     question instead of immediately using generic questions.
 
-    Routes through whichever backend is active (LiteRT-LM or OpenRouter),
-    same as the primary request.
+    Tries LiteRT-LM first and uses OpenRouter only if LiteRT-LM fails.
     """
 
     repair_instruction = {
@@ -932,10 +931,23 @@ def request_repair_question(messages):
     }
 
     try:
-        if USE_LITERT_LM:
-            return call_litert_lm(messages + [repair_instruction])
-        return call_openrouter(messages + [repair_instruction])
-    except Exception:
+        # Primary backend: LiteRT-LM.
+        # OpenRouter is used only if LiteRT-LM fails.
+        if LITERT_MODEL_PATH:
+            try:
+                return call_litert_lm(messages + [repair_instruction])
+            except Exception as litert_error:
+                print("\nLiteRT-LM repair failed; trying OpenRouter fallback.")
+                print(litert_error)
+
+        # Fallback backend: OpenRouter / Nemotron Ultra.
+        if OPENROUTER_API_KEY:
+            return call_openrouter(messages + [repair_instruction])
+
+        return ""
+    except Exception as error:
+        print("\nAI repair fallback failed:")
+        print(error)
         return ""
 
 
@@ -945,8 +957,7 @@ def request_repair_question(messages):
 
 def fallback_question(messages):
     """
-    Intelligent fallback used only if the active backend (LiteRT-LM or
-    OpenRouter) fails.
+    Intelligent fallback used only if both LiteRT-LM and OpenRouter fail.
 
     Generates object-specific questions instead of generic ones.
     """
@@ -1357,7 +1368,7 @@ def build_final_prompt(messages):
     is_vehicle = any(
         re.search(
             rf"\b{re.escape(word)}\b",
-            lower_object,
+            lower_object,  
         )
         for word in vehicle_words
     )
@@ -1376,18 +1387,11 @@ def build_final_prompt(messages):
     # --------------------------------------------------------
 
     final_prompt = (
-        f"A complete {description}, "
-        f"entire object clearly visible in a {view_instruction}, "
-        f"centered and isolated on a plain white background, "
-        f"simple composition, "
-        f"clear recognizable silhouette, "
-        f"highly visible outer contour, "
-        f"single object only, "
-        f"no people, "
-        f"no text, "
-        f"no extra objects, "
-        f"no clutter, "
-        f"no cropped parts."
+        f"Single complete {description}, centered, fully visible, "
+        f"one object only, plain white background, "
+        f"clean studio product photo, clear outer shape, "
+        f"no second object, no duplicate, no multiple views, "
+        f"no collage, no cropped parts, no extra objects, no text."
     )
 
     return normalize_text(final_prompt)
@@ -1411,27 +1415,22 @@ def chat_with_ai(messages):
 
         FINAL_PROMPT: ...
 
-    Backend selection: uses LiteRT-LM (local/edge) if USE_LITERT_LM=true in
-    .env, otherwise uses OpenRouter — exactly as before. Default is
-    OpenRouter, so existing behavior is unchanged unless you opt in.
+    Backend selection: tries LiteRT-LM first when LITERT_MODEL_PATH is
+    configured. If LiteRT-LM fails, OpenRouter is used as the fallback.
+    If both backends fail, the existing deterministic fallback is used.
     """
 
     # --------------------------------------------------------
     # Validate active backend is configured
     # --------------------------------------------------------
 
-    if USE_LITERT_LM:
-        if not LITERT_MODEL_PATH:
-            raise ValueError(
-                "LITERT_MODEL_PATH was not found. "
-                "Please check your .env file."
-            )
-    else:
-        if not OPENROUTER_API_KEY:
-            raise ValueError(
-                "OPENROUTER_API_KEY was not found. "
-                "Please check your .env file."
-            )
+    # LiteRT-LM is the primary backend and OpenRouter is the fallback.
+    # At least one backend must be configured.
+    if not LITERT_MODEL_PATH and not OPENROUTER_API_KEY:
+        raise ValueError(
+            "Neither LiteRT-LM nor OpenRouter is configured. "
+            "Please check your .env file."
+        )
 
     # --------------------------------------------------------
     # Empty conversation
@@ -1468,20 +1467,47 @@ def chat_with_ai(messages):
     # ========================================================
 
     try:
-        if USE_LITERT_LM:
-            reply = call_litert_lm(messages)
-        else:
-            reply = call_openrouter(messages)
+        # Primary backend: LiteRT-LM.
+        if LITERT_MODEL_PATH:
+            try:
+                print("\n[AI] Trying LiteRT-LM...")
+                reply = call_litert_lm(messages)
+                print("[AI] LiteRT-LM succeeded.")
 
-        return create_question_response(
-            reply,
-            messages,
-        )
+                return create_question_response(
+                    reply,
+                    messages,
+                )
+            except Exception as litert_error:
+                print("\n==============================")
+                print("LITERT-LM ERROR")
+                print(litert_error)
+                print("Falling back to OpenRouter...")
+                print("==============================\n")
 
-    except RuntimeError as e:
-        backend_name = "LITERT-LM" if USE_LITERT_LM else "OPENROUTER"
-        print(f"\n==============================")
-        print(f"{backend_name} ERROR")
+        # Fallback backend: OpenRouter / Nemotron Ultra.
+        if OPENROUTER_API_KEY:
+            try:
+                print("\n[AI] Trying OpenRouter fallback...")
+                reply = call_openrouter(messages)
+                print("[AI] OpenRouter fallback succeeded.")
+
+                return create_question_response(
+                    reply,
+                    messages,
+                )
+            except Exception as openrouter_error:
+                print("\n==============================")
+                print("OPENROUTER ERROR")
+                print(openrouter_error)
+                print("==============================\n")
+
+        # Existing final deterministic fallback.
+        return fallback_question(messages)
+
+    except Exception as e:
+        print("\n==============================")
+        print("AI BACKEND ERROR")
         print(e)
         print("==============================\n")
 

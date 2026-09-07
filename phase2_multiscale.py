@@ -10,23 +10,24 @@ Rationale for sweeping scale:
   layout with the Phase-4 fitness function finds that global optimum cheaply,
   since each layout evaluation is O(pieces x zones x rotations).
 
-CHANGES vs. previous version
------------------------------
-* CHANGE (winner selection): `run()` used to pick the best scale purely by
-  fitness score (`max(self.all_results, key=lambda r: r.score)`). Score is a
-  weighted blend of coverage, cuts, fragmentation, and waste — so a scale
-  with slightly lower coverage but much less waste/fewer cuts could win over
-  a scale with 100% coverage. That's intentional balancing behavior, but it
-  means "best" doesn't always mean "highest coverage", which surprised
-  expectations. Winner selection now prioritizes coverage_ratio FIRST, using
-  score only to break ties between scales with equal/near-equal coverage —
-  this matches the selection logic app.py already uses when comparing across
-  multiple generated candidates ("Find best candidate among all generated
-  candidates": coverage first, score as tiebreaker), so behavior is now
-  consistent in both places instead of using two different rules.
-  Trade-off: picking by coverage first will more often land on the scale
-  with more waste and more cuts, since that's exactly the balancing the old
-  score-only selection was doing.
+WINNER SELECTION:
+  The best scale is selected primarily by COVERAGE.
+
+  Selection priority:
+    1. Valid geometry
+    2. Highest coverage_ratio
+    3. Fitness score only when coverage is equal
+    4. Waste only as a final tie-breaker
+
+  Cuts are NOT used to choose a layout when another valid layout has
+  higher coverage.
+
+  Example:
+      40% -> 84.9% coverage
+      50% -> 73.7% coverage
+      60% -> 83.0% coverage
+
+  The 40% layout must be selected because 84.9% is the highest coverage.
 """
 
 from __future__ import annotations
@@ -49,15 +50,26 @@ from phase4_fitness import (
 
 logger = logging.getLogger(__name__)
 
-# Optimized default placement search parameters for rapid execution across scale sweeps
-FAST_DEFAULT_ZONES = 6
-FAST_DEFAULT_ROTATIONS = [0, 45, 90, 135, 180, 225, 270, 315]
 
-# Layouts within 0.1% of full target coverage are equivalent for selection.
-# Once this hard puzzle-fit threshold is reached, use fewer cuts as the first
-# quality tie-breaker rather than preferring a visually worse scale for a tiny
-# floating-point coverage difference.
-FULL_PUZZLE_COVERAGE = 0.999
+# ---------------------------------------------------------------------------
+# Optimized default placement search parameters
+#
+# These are kept exactly as before so that the existing execution speed,
+# number of zones, and rotation search are not changed.
+# ---------------------------------------------------------------------------
+
+FAST_DEFAULT_ZONES = 6
+
+FAST_DEFAULT_ROTATIONS = [
+    0,
+    45,
+    90,
+    135,
+    180,
+    225,
+    270,
+    315,
+]
 
 
 class MultiScaleOptimizer:
@@ -66,8 +78,10 @@ class MultiScaleOptimizer:
     a FitnessResult for each step.
 
     The base polygon passed to `run()` is assumed to already fill the
-    environment bounds at scale=1.0.  The optimizer rescales it at each step
+    environment bounds at scale=1.0. The optimizer rescales it at each step
     and re-centres it inside the bounds.
+
+    Winner selection is based primarily on the highest valid coverage.
     """
 
     def __init__(
@@ -77,72 +91,145 @@ class MultiScaleOptimizer:
         scale_min: float = 0.50,
         scale_max: float = 1.00,
         scale_step: float = 0.05,
-        fitness_weights: Tuple[float, float, float, float] = (0.25, 0.15, 0.40, 0.20),
+        fitness_weights: Tuple[float, float, float, float] = (
+            0.25,
+            0.15,
+            0.40,
+            0.20,
+        ),
         layout_kwargs: dict | None = None,
     ):
         """
         Parameters
         ----------
-        inventory       : Full piece inventory (passed to GreedyPlacementEngine).
-        bounds          : Environment bounding box.
-        scale_min/max   : Inclusive scale range (fractions, e.g. 0.5 -> 1.0).
-        scale_step      : Increment between tested scales.
-        fitness_weights : (w1, w2, w3, w4) forwarded to FitnessEvaluator.
-        layout_kwargs   : Extra keyword arguments for GreedyPlacementEngine.
+        inventory
+            Full piece inventory passed to GreedyPlacementEngine.
+
+        bounds
+            Environment bounding box.
+
+        scale_min / scale_max
+            Inclusive scale range.
+
+        scale_step
+            Increment between tested scales.
+
+        fitness_weights
+            (w1, w2, w3, w4) forwarded to FitnessEvaluator.
+
+        layout_kwargs
+            Extra keyword arguments for GreedyPlacementEngine.
         """
+
         self.inventory = inventory
         self.bounds = bounds
         self.scale_min = scale_min
         self.scale_max = scale_max
         self.scale_step = scale_step
-        self.evaluator = FitnessEvaluator(weights=fitness_weights)
+
+        self.evaluator = FitnessEvaluator(
+            weights=fitness_weights
+        )
+
         self.fitness_weights = fitness_weights
-        
-        # Merge fast performance defaults with user-supplied layout_kwargs
+
+        # ------------------------------------------------------------------
+        # Keep the existing fast defaults unchanged.
+        # ------------------------------------------------------------------
+
         default_layout_params = {
             "n_structural_zones": FAST_DEFAULT_ZONES,
             "rotation_candidates": FAST_DEFAULT_ROTATIONS,
         }
+
         if layout_kwargs:
             default_layout_params.update(layout_kwargs)
 
         self.layout_kwargs = default_layout_params
+
         self.all_results: List[FitnessResult] = []
 
-    # ------------------------------------------------------------------
+    # ----------------------------------------------------------------------
     def run(self, base_polygon: Polygon) -> FitnessResult:
         """
         Run the full multi-scale optimisation and return the best result.
 
-        Parameters
-        ----------
-        base_polygon : Target polygon normalised to fill bounds at scale=1.0.
+        The winner is selected using:
+
+            1. Valid geometry
+            2. Highest coverage
+            3. Fitness score as a tie-breaker
+            4. Waste as a final tie-breaker
+
+        Cuts are NOT used to prefer a lower-coverage layout.
         """
-        # Build the scale grid (include scale_max even with float arithmetic)
+
+        # ------------------------------------------------------------------
+        # Build the scale grid.
+        #
+        # This is unchanged so the same scales are evaluated and execution
+        # speed remains unchanged.
+        # ------------------------------------------------------------------
+
         scales = np.arange(
             self.scale_min,
             self.scale_max + self.scale_step * 0.5,
             self.scale_step,
         )
-        scales = np.clip(scales, self.scale_min, self.scale_max)
+
+        scales = np.clip(
+            scales,
+            self.scale_min,
+            self.scale_max,
+        )
 
         logger.info(
             "Multi-scale optimisation: %d steps [%.0f%% -> %.0f%%]",
-            len(scales), self.scale_min * 100, self.scale_max * 100,
+            len(scales),
+            self.scale_min * 100,
+            self.scale_max * 100,
         )
 
         self.all_results = []
+
+        # ------------------------------------------------------------------
+        # Evaluate every scale exactly as before.
+        # ------------------------------------------------------------------
+
         for scale in scales:
-            result = self._evaluate_scale(base_polygon, float(scale))
+
+            result = self._evaluate_scale(
+                base_polygon,
+                float(scale),
+            )
+
             self.all_results.append(result)
 
-            # Compute actual cut count and true waste percentage relative to total scrap used
-            total_cuts = sum(len(p.cut_lines) for p in result.layout.placed_pieces)
-            total_scrap_used = sum(p.piece.area for p in result.layout.placed_pieces)
+            # --------------------------------------------------------------
+            # Compute actual cut count and true waste percentage.
+            #
+            # These values are still logged for information.
+            # They are NOT used to choose a higher/lower coverage winner.
+            # --------------------------------------------------------------
+
+            total_cuts = sum(
+                len(p.cut_lines)
+                for p in result.layout.placed_pieces
+            )
+
+            total_scrap_used = sum(
+                p.piece.area
+                for p in result.layout.placed_pieces
+            )
+
             total_waste_area = result.layout.total_waste_area
 
             waste_pct = (
-                (100.0 * total_waste_area / total_scrap_used)
+                (
+                    100.0
+                    * total_waste_area
+                    / total_scrap_used
+                )
                 if total_scrap_used > 0
                 else 0.0
             )
@@ -157,37 +244,124 @@ class MultiScaleOptimizer:
                 waste_pct,
             )
 
-        # Only a valid non-overlapping partition is eligible to win.  Coverage
-        # and fitness then select the strongest tangram-style scale.
+        # ------------------------------------------------------------------
+        # SELECT THE BEST RESULT.
+        #
+        # IMPORTANT:
+        #
+        # Coverage is now the PRIMARY quality criterion.
+        #
+        # Therefore:
+        #
+        #   40% -> 84.9%
+        #   50% -> 73.7%
+        #   60% -> 83.0%
+        #
+        # 40% will win.
+        #
+        # A layout with fewer cuts can NEVER beat a layout with higher
+        # coverage simply because it has fewer cuts.
+        # ------------------------------------------------------------------
+
         best = max(
             self.all_results,
             key=self._deliverable_key,
         )
+
         logger.info(
             "Best: scale=%.0f%%  coverage=%.1f%%  score=%.4f",
-            best.scale_factor * 100, best.layout.coverage_ratio * 100, best.score,
+            best.scale_factor * 100,
+            best.layout.coverage_ratio * 100,
+            best.score,
         )
+
         return best
 
+    # ----------------------------------------------------------------------
     def _deliverable_key(self, result: FitnessResult):
-        """Rank scale results without allowing invalid geometry to win."""
+        """
+        Rank scale results primarily by coverage.
+
+        Selection order:
+
+            1. Valid geometry
+            2. Highest coverage
+            3. Highest fitness score if coverage is equal
+            4. Lowest waste if coverage and score are equal
+
+        IMPORTANT:
+            total_cuts is deliberately NOT part of the ranking.
+
+        This ensures that a layout with higher coverage always wins over a
+        layout with lower coverage, regardless of the number of cuts.
+        """
+
         layout = result.layout
+
+        # ------------------------------------------------------------------
+        # Check geometric validity.
+        #
+        # A layout with overlaps or pieces outside the allowed bounds should
+        # not be selected even if it reports high coverage.
+        # ------------------------------------------------------------------
+
         valid = (
-            FitnessEvaluator._overlap_area(layout) <= OVERLAP_TOLERANCE
-            and FitnessEvaluator._outside_area(layout) <= OUTSIDE_TOLERANCE
-        )
-        return (
-            1 if valid else 0,
-            1 if valid and layout.coverage_ratio >= FULL_PUZZLE_COVERAGE else 0,
-            -int(layout.total_cuts),
-            float(result.score) if valid else float("-inf"),
-            float(layout.coverage_ratio) if valid else 0.0,
-            -float(layout.total_waste_area),
+            FitnessEvaluator._overlap_area(layout)
+            <= OVERLAP_TOLERANCE
+            and
+            FitnessEvaluator._outside_area(layout)
+            <= OUTSIDE_TOLERANCE
         )
 
-    # ------------------------------------------------------------------
-    def _evaluate_scale(self, base_polygon: Polygon, scale: float) -> FitnessResult:
-        target = self._scale_and_centre(base_polygon, scale)
+        # ------------------------------------------------------------------
+        # IMPORTANT:
+        #
+        # Coverage is BEFORE score and waste.
+        #
+        # This is the key correction.
+        #
+        # Example:
+        #
+        #   Layout A:
+        #       coverage = 84.9%
+        #       score    = -0.167
+        #       cuts     = 6
+        #
+        #   Layout B:
+        #       coverage = 73.7%
+        #       score    = -0.227
+        #       cuts     = 5
+        #
+        # Layout A wins because:
+        #
+        #       84.9% > 73.7%
+        #
+        # Cuts are completely ignored for this decision.
+        # ------------------------------------------------------------------
+
+        return (
+            1 if valid else 0,
+            float(layout.coverage_ratio) if valid else 0.0,
+            float(result.score) if valid else float("-inf"),
+            -float(layout.total_waste_area) if valid else float("-inf"),
+        )
+
+    # ----------------------------------------------------------------------
+    def _evaluate_scale(
+        self,
+        base_polygon: Polygon,
+        scale: float,
+    ) -> FitnessResult:
+        """
+        Evaluate one scale using the existing Phase 3 placement engine.
+
+        No Phase 3 functionality is changed.
+        """
+
+        target = self._scale_and_centre(
+            base_polygon,
+            scale,
+        )
 
         engine = GreedyPlacementEngine(
             inventory=self.inventory,
@@ -195,7 +369,9 @@ class MultiScaleOptimizer:
             bounds=self.bounds,
             **self.layout_kwargs,
         )
+
         layout = engine.run()
+
         s = self.evaluator.score(layout)
 
         return FitnessResult(
@@ -205,24 +381,58 @@ class MultiScaleOptimizer:
             weights=self.fitness_weights,
         )
 
-    def _scale_and_centre(self, polygon: Polygon, scale: float) -> Polygon:
+    # ----------------------------------------------------------------------
+    def _scale_and_centre(
+        self,
+        polygon: Polygon,
+        scale: float,
+    ) -> Polygon:
         """
         Scale `polygon` so it occupies `scale` fraction of the environment,
         preserving aspect ratio, then translate to centre within the bounds.
+
+        This functionality is unchanged.
         """
+
         minx, miny, maxx, maxy = polygon.bounds
-        pw, ph = maxx - minx, maxy - miny
+
+        pw = maxx - minx
+        ph = maxy - miny
+
         if pw == 0 or ph == 0:
             return polygon
 
         target_w = self.bounds.width * scale
         target_h = self.bounds.height * scale
-        factor = min(target_w / pw, target_h / ph)
 
-        scaled = affinity.scale(polygon, xfact=factor, yfact=factor, origin="centroid")
+        factor = min(
+            target_w / pw,
+            target_h / ph,
+        )
+
+        scaled = affinity.scale(
+            polygon,
+            xfact=factor,
+            yfact=factor,
+            origin="centroid",
+        )
 
         s_minx, s_miny, s_maxx, s_maxy = scaled.bounds
-        tx = (self.bounds.width - (s_maxx - s_minx)) / 2 - s_minx
-        ty = (self.bounds.height - (s_maxy - s_miny)) / 2 - s_miny
 
-        return _as_valid(affinity.translate(scaled, xoff=tx, yoff=ty))
+        tx = (
+            (self.bounds.width - (s_maxx - s_minx)) / 2
+            - s_minx
+        )
+
+        ty = (
+            (self.bounds.height - (s_maxy - s_miny)) / 2
+            - s_miny
+        )
+
+        return _as_valid(
+            affinity.translate(
+                scaled,
+                xoff=tx,
+                yoff=ty,
+            )
+        )

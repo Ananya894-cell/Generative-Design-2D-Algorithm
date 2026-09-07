@@ -21,7 +21,7 @@ from shapely.validation import make_valid
 # ScrapWMS location
 # ---------------------------------------------------------------------------
 
-SCRAP_WMS_ROOT = Path(r"C:\IISC_ScrapWMS\IISC project")
+SCRAP_WMS_ROOT = Path(__file__).resolve().parent / "IISC project"
 DATABASE_PATH = SCRAP_WMS_ROOT / "scrap_inventory.db"
 
 # Keep the same physical-to-world conversion used by the existing JSON loader.

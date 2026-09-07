@@ -117,7 +117,7 @@ MIN_COVERAGE_ABS = 1.0
 # Reject placements that keep only a tiny sliver of the landed scrap during
 # the normal pass. Near completion the rule is relaxed because the last
 # residual corner may legitimately require a small piece.
-MIN_PLACEMENT_EFFICIENCY = 0.85
+MIN_PLACEMENT_EFFICIENCY = 0.60
 
 # Preserved whole-piece/no-cut behaviour.
 WHOLE_PIECE_MIN_CONTAINMENT = 0.985

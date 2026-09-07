@@ -54,7 +54,7 @@ from scrap_wms_integration.database_bridge import load_inventory_pieces as load_
 # ---------------------------------------------------------------------------
 # Her project remains separate from this project.  The CV pipeline is loaded
 # lazily only when the user actually presses "Process Scrap Image".
-SCRAP_WMS_ROOT = Path(r"C:\IISC_ScrapWMS\IISC project")
+SCRAP_WMS_ROOT = Path(__file__).resolve().parent / "scrap_wms_integration" / "IISC project"
 
 
 @st.cache_resource(show_spinner=False)
