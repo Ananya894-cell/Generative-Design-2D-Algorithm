@@ -18,27 +18,36 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
 
 # ------------------------------------------------------------
-# LiteRT-LM (opt-in local/edge backend)
+# Generation backends
 # ------------------------------------------------------------
-# Defaults to False so behavior is byte-identical to before unless someone
-# deliberately opts in via .env. When True, chat_with_ai() routes the
-# QUESTION-STAGE calls through a local LiteRT-LM model instead of OpenRouter.
-# FINAL_PROMPT generation (build_final_prompt) is already fully local/
-# deterministic and untouched either way.
+# The UI will choose exactly one generation backend per conversation:
+#   - online  -> OpenRouter / Nemotron
+#   - offline -> LiteRT-LM
 #
-# Setup (see conversation for full install instructions):
+# There is NO automatic backend switching here.
+# FINAL_PROMPT generation (build_final_prompt) remains fully local/
+# deterministic and does not call either backend.
+#
+# Setup:
 #   pip install litert-lm-api
 #   pip install litert-lm   (CLI, used once to download a .litertlm model file)
 #
-# .env additions:
-#   USE_LITERT_LM=true
+# .env:
+#   OPENROUTER_API_KEY=...
 #   LITERT_MODEL_PATH=/path/to/your/model.litertlm
+#
+# Retained for compatibility with existing .env files. Backend selection
+# is controlled explicitly by chat_with_ai(..., backend=...).
 USE_LITERT_LM = os.getenv("USE_LITERT_LM", "false").strip().lower() in ("1", "true", "yes")
 LITERT_MODEL_PATH = os.getenv("LITERT_MODEL_PATH", "")
 
-# Lazily-created, cached across calls — loading the model takes several
-# seconds, so we don't want to reload it on every single chat turn.
+# Lazily-created and cached across calls. This avoids reloading the local
+# model on every question.
 _litert_engine = None
+
+# Reuse the same HTTP connection for consecutive OpenRouter turns when
+# possible, reducing repeated TCP/TLS connection overhead.
+_openrouter_session = requests.Session()
 
 
 # ============================================================
@@ -511,7 +520,7 @@ EXAMPLES: ...
 # ============================================================
 
 def call_openrouter(messages):
-    """Send the conversation to OpenRouter."""
+    """Send one question-stage request to OpenRouter / Nemotron."""
 
     if not OPENROUTER_API_KEY:
         raise ValueError(
@@ -533,23 +542,29 @@ def call_openrouter(messages):
             }
         ] + messages,
         "temperature": 0.0,
-        "max_tokens": 256,
+        # The UI only needs one short question + four examples.
+        "max_tokens": 96,
+        # Nemotron is being used only for concise question generation, so
+        # disable unnecessary reasoning for this stage.
+        "reasoning": {
+            "effort": "none",
+        },
     }
 
     try:
-        response = requests.post(
+        response = _openrouter_session.post(
             OPENROUTER_URL,
             headers=headers,
             json=payload,
-            timeout=60,
+            timeout=(3.0, 15.0),
         )
-
         response.raise_for_status()
 
-    except requests.exceptions.Timeout:
+    except requests.exceptions.Timeout as error:
         raise RuntimeError(
-            "The AI request timed out. Please try again."
-        )
+            "OpenRouter request timed out. "
+            "Please check the connection or select Offline Generation."
+        ) from error
 
     except requests.exceptions.HTTPError as error:
         status_code = (
@@ -566,20 +581,19 @@ def call_openrouter(messages):
         raise RuntimeError(
             f"OpenRouter request failed "
             f"(HTTP {status_code}): {details}"
-        )
+        ) from error
 
     except requests.exceptions.RequestException as error:
         raise RuntimeError(
             f"OpenRouter request failed: {error}"
-        )
+        ) from error
 
     try:
         data = response.json()
-
-    except ValueError:
+    except ValueError as error:
         raise RuntimeError(
             "OpenRouter returned invalid JSON."
-        )
+        ) from error
 
     if "choices" not in data or not data["choices"]:
         raise RuntimeError(
@@ -587,24 +601,18 @@ def call_openrouter(messages):
         )
 
     message = data["choices"][0].get("message", {})
-
     reply = ""
 
-    #Normal text response
     if isinstance(message.get("content"), str):
         reply = message["content"]
 
-    #Some models return a list of content blocks
     elif isinstance(message.get("content"), list):
         for part in message["content"]:
             if isinstance(part, dict) and part.get("type") == "text":
                 reply += part.get("text", "")
 
-    #Fallback
     reply = reply.strip()
-    print("\n================ RAW AI RESPONSE ================\n")
-    print(reply)
-    print("\n================================================\n")
+
     if not reply:
         raise RuntimeError(
             "The AI returned an empty response."
@@ -614,7 +622,7 @@ def call_openrouter(messages):
 
 
 # ============================================================
-# LITERT-LM REQUEST (opt-in local/edge backend)
+# LITERT-LM REQUEST (explicit offline backend)
 # ============================================================
 
 def _get_litert_engine():
@@ -895,69 +903,49 @@ def parse_ai_response(reply):
 
 
 # ============================================================
-# DYNAMIC FALLBACK (works with either backend)
+# SAME-BACKEND RESPONSE REPAIR
 # ============================================================
 
-def request_repair_question(messages):
+def request_repair_question(messages, backend):
     """
-    If the first model response was malformed, make one small
-    second request asking the model for a clean object-specific
-    question instead of immediately using generic questions.
-
-    Tries LiteRT-LM first and uses OpenRouter only if LiteRT-LM fails.
+    Repair a malformed question response using the SAME backend selected
+    by the user. It never switches to the other backend.
     """
 
     repair_instruction = {
         "role": "user",
         "content": (
-            """
-            Return ONLY the next design question.
-
-            Do NOT explain.
-
-            Do NOT reason.
-
-            Do NOT describe your thinking.
-
-            Return exactly:
-
-            QUESTION: <one question>
-
-            EXAMPLES: <four examples>
-
-            Nothing else.
-            """
+            "Return ONLY the next design question.\n"
+            "Do NOT explain.\n"
+            "Do NOT reason.\n"
+            "Do NOT describe your thinking.\n"
+            "Return exactly:\n"
+            "QUESTION: <one question>\n"
+            "EXAMPLES: <four examples>\n"
+            "Nothing else."
         ),
     }
 
-    try:
-        # Primary backend: LiteRT-LM.
-        # OpenRouter is used only if LiteRT-LM fails.
-        if LITERT_MODEL_PATH:
-            try:
-                return call_litert_lm(messages + [repair_instruction])
-            except Exception as litert_error:
-                print("\nLiteRT-LM repair failed; trying OpenRouter fallback.")
-                print(litert_error)
+    repair_messages = messages + [repair_instruction]
 
-        # Fallback backend: OpenRouter / Nemotron Ultra.
-        if OPENROUTER_API_KEY:
-            return call_openrouter(messages + [repair_instruction])
+    if backend == "online":
+        return call_openrouter(repair_messages)
 
-        return ""
-    except Exception as error:
-        print("\nAI repair fallback failed:")
-        print(error)
-        return ""
+    if backend == "offline":
+        return call_litert_lm(repair_messages)
+
+    raise ValueError(
+        "Invalid generation backend. Use 'online' or 'offline'."
+    )
 
 
 # ============================================================
-# LAST-RESORT FALLBACK
+# LEGACY DETERMINISTIC QUESTION HELPER
 # ============================================================
 
 def fallback_question(messages):
     """
-    Intelligent fallback used only if both LiteRT-LM and OpenRouter fail.
+    Legacy deterministic question helper retained for compatibility.
 
     Generates object-specific questions instead of generic ones.
     """
@@ -1262,9 +1250,9 @@ def fallback_question(messages):
 # CREATE QUESTION RESPONSE FOR UI
 # ============================================================
 
-def create_question_response(reply, messages):
+def create_question_response(reply, messages, backend):
     """
-    Convert model output into:
+    Convert a model response into the clean UI format:
 
     Question
 
@@ -1273,31 +1261,32 @@ def create_question_response(reply, messages):
 
     question, examples = parse_ai_response(reply)
 
-
-
-    # --------------------------------------------------------
-    # First response malformed -> ask model once more
-    # --------------------------------------------------------
-
+    # A malformed response gets one repair attempt using the SAME selected
+    # backend only. This preserves the user's explicit Online/Offline choice.
     if not question or not examples:
-        repaired_reply = request_repair_question(messages)
+        try:
+            repaired_reply = request_repair_question(messages, backend)
+            repaired_question, repaired_examples = parse_ai_response(
+                repaired_reply
+            )
 
-        repaired_question, repaired_examples = (
-            parse_ai_response(repaired_reply)
-        )
+            if repaired_question:
+                question = repaired_question
 
-        if repaired_question:
-            question = repaired_question
+            if repaired_examples:
+                examples = repaired_examples
 
-        if repaired_examples:
-            examples = repaired_examples
+        except Exception as repair_error:
+            print("\n[AI] Same-backend response repair failed:")
+            print(repair_error)
 
-    # --------------------------------------------------------
-    # Backend still failed -> last-resort fallback
-    # --------------------------------------------------------
-
+    # Do not silently switch backends. If the selected model did not return
+    # a usable question, surface a clear error to the caller.
     if not question:
-        return fallback_question(messages)
+        raise RuntimeError(
+            f"The selected {backend} generation backend returned an "
+            "unusable question response. Please try again."
+        )
 
     if not examples:
         return question
@@ -1401,9 +1390,16 @@ def build_final_prompt(messages):
 # MAIN FUNCTION USED BY app.py
 # ============================================================
 
-def chat_with_ai(messages):
+def chat_with_ai(messages, backend="online"):
     """
     Main function imported by app.py.
+
+    backend:
+        "online"  -> OpenRouter / Nemotron
+        "offline" -> LiteRT-LM
+
+    The UI is responsible for selecting the backend. This function never
+    automatically switches from one backend to the other.
 
     During the conversation it returns:
 
@@ -1414,23 +1410,48 @@ def chat_with_ai(messages):
     After three follow-up answers it returns:
 
         FINAL_PROMPT: ...
-
-    Backend selection: tries LiteRT-LM first when LITERT_MODEL_PATH is
-    configured. If LiteRT-LM fails, OpenRouter is used as the fallback.
-    If both backends fail, the existing deterministic fallback is used.
     """
 
+    backend = str(backend).strip().lower()
+
+    # Accept a few clear aliases so the later UI integration can remain
+    # simple without changing the underlying behavior.
+    backend_aliases = {
+        "online": "online",
+        "nemotron": "online",
+        "openrouter": "online",
+        "offline": "offline",
+        "litert": "offline",
+        "litert-lm": "offline",
+        "litertlm": "offline",
+    }
+
+    if backend not in backend_aliases:
+        raise ValueError(
+            "Invalid generation backend. "
+            "Use 'online' for Nemotron/OpenRouter or "
+            "'offline' for LiteRT-LM."
+        )
+
+    backend = backend_aliases[backend]
+
     # --------------------------------------------------------
-    # Validate active backend is configured
+    # Validate the selected backend only
     # --------------------------------------------------------
 
-    # LiteRT-LM is the primary backend and OpenRouter is the fallback.
-    # At least one backend must be configured.
-    if not LITERT_MODEL_PATH and not OPENROUTER_API_KEY:
-        raise ValueError(
-            "Neither LiteRT-LM nor OpenRouter is configured. "
-            "Please check your .env file."
-        )
+    if backend == "online":
+        if not OPENROUTER_API_KEY:
+            raise ValueError(
+                "Online Generation is selected, but OPENROUTER_API_KEY "
+                "was not found. Please check your .env file."
+            )
+
+    elif backend == "offline":
+        if not LITERT_MODEL_PATH:
+            raise ValueError(
+                "Offline Generation is selected, but LITERT_MODEL_PATH "
+                "was not found. Please set it in your .env file."
+            )
 
     # --------------------------------------------------------
     # Empty conversation
@@ -1459,7 +1480,6 @@ def chat_with_ai(messages):
 
     if user_count >= 4:
         final_prompt = build_final_prompt(messages)
-
         return f"FINAL_PROMPT: {final_prompt}"
 
     # ========================================================
@@ -1467,48 +1487,25 @@ def chat_with_ai(messages):
     # ========================================================
 
     try:
-        # Primary backend: LiteRT-LM.
-        if LITERT_MODEL_PATH:
-            try:
-                print("\n[AI] Trying LiteRT-LM...")
-                reply = call_litert_lm(messages)
-                print("[AI] LiteRT-LM succeeded.")
+        if backend == "online":
+            print("\n[AI] Using Online Generation: OpenRouter / Nemotron")
+            reply = call_openrouter(messages)
+        else:
+            print("\n[AI] Using Offline Generation: LiteRT-LM")
+            reply = call_litert_lm(messages)
 
-                return create_question_response(
-                    reply,
-                    messages,
-                )
-            except Exception as litert_error:
-                print("\n==============================")
-                print("LITERT-LM ERROR")
-                print(litert_error)
-                print("Falling back to OpenRouter...")
-                print("==============================\n")
+        return create_question_response(
+            reply,
+            messages,
+            backend,
+        )
 
-        # Fallback backend: OpenRouter / Nemotron Ultra.
-        if OPENROUTER_API_KEY:
-            try:
-                print("\n[AI] Trying OpenRouter fallback...")
-                reply = call_openrouter(messages)
-                print("[AI] OpenRouter fallback succeeded.")
-
-                return create_question_response(
-                    reply,
-                    messages,
-                )
-            except Exception as openrouter_error:
-                print("\n==============================")
-                print("OPENROUTER ERROR")
-                print(openrouter_error)
-                print("==============================\n")
-
-        # Existing final deterministic fallback.
-        return fallback_question(messages)
-
-    except Exception as e:
+    except Exception as error:
         print("\n==============================")
-        print("AI BACKEND ERROR")
-        print(e)
+        print("AI GENERATION ERROR")
+        print(error)
         print("==============================\n")
+        # No backend fallback is performed. The selected backend remains
+        # the only backend used for this turn.
+        raise
 
-        return fallback_question(messages)

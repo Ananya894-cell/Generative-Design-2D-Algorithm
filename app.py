@@ -29,6 +29,7 @@ from main import (
     build_inventory, load_inventory_from_folder,
     plot_score_curve, save_per_piece_cuts, visualize, visualize_all,
 )
+from sqlite_inventory_loader import load_inventory_from_sqlite
 from models import EnvironmentBounds
 from phase1_vision import (
     ContourExtractor,
@@ -45,7 +46,6 @@ from phase4_fitness import (
 )
 from conversational_ai import chat_with_ai
 from cad_export import DXFExporter
-from cad_validation import validate_dxf
 from scrap_wms_integration.database_bridge import load_inventory_pieces as load_wms_inventory_pieces
 
 
@@ -318,25 +318,6 @@ st.markdown(
         opacity: 1;
     }
 
-    .dxf-validation-card {
-        padding: 15px 17px;
-        border-radius: 15px;
-        border: 1px solid rgba(255,255,255,0.09);
-        background: rgba(255,255,255,0.035);
-        margin: 10px 0 14px 0;
-    }
-
-    .dxf-validation-title {
-        font-size: 1rem;
-        font-weight: 700;
-        margin-bottom: 8px;
-    }
-
-    .dxf-validation-note {
-        color: #a9b0bd;
-        font-size: 0.85rem;
-        margin-top: 8px;
-    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -497,69 +478,269 @@ def save_clean_scrap_layout(
 
 
 # ---------------------------------------------------------------------------
-# CAD/DXF validation display
+# Three-stage winning-layout visualisation
 # ---------------------------------------------------------------------------
-def show_dxf_validation(dxf_path: Path) -> None:
+def save_three_stage_layout(result, out_path: str) -> None:
     """
-    Display the read-only DXF validation result in the browser.
+    Visualisation-only replacement for the winning-layout PNG.
 
-    This does not modify the DXF or any Phase 1-4 result.
+    Panel 1: existing full scrap placement, waste and physical cut lines.
+    Panel 2: target silhouette plus the FINAL CUT PIECE OUTLINES only
+             (red, no fill), showing how the cut pieces fit together.
+    Panel 3: existing clean final kept pieces with their normal colours.
+
+    This function does not change any placement, optimisation, scoring,
+    inventory, scale sweep, DXF, or Phase-1/2/3/4 behaviour.
     """
     try:
-        validation = validate_dxf(dxf_path)
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        import matplotlib.cm as cm
+        from matplotlib.patches import PathPatch
+        from matplotlib.path import Path as MPath
+        from shapely.geometry import Polygon, MultiPolygon, GeometryCollection
 
-        st.markdown(
-            """
-            <div class="dxf-validation-card">
-                <div class="dxf-validation-title">
-                    🛠️ CAD / DXF Validation
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
+        layout = result.layout
+        colors = cm.Set2(np.linspace(0, 1, max(len(layout.placed_pieces), 1)))
+
+        def add_polygon(ax, polygon, facecolor="none", edgecolor="k",
+                        linewidth=0.8, linestyle="-", zorder=2):
+            if polygon is None or polygon.is_empty:
+                return
+
+            if isinstance(polygon, Polygon):
+                coords = list(polygon.exterior.coords)
+                if len(coords) < 3:
+                    return
+                codes = (
+                    [MPath.MOVETO]
+                    + [MPath.LINETO] * (len(coords) - 2)
+                    + [MPath.CLOSEPOLY]
+                )
+                ax.add_patch(
+                    PathPatch(
+                        MPath(coords, codes),
+                        facecolor=facecolor,
+                        edgecolor=edgecolor,
+                        linewidth=linewidth,
+                        linestyle=linestyle,
+                        zorder=zorder,
+                    )
+                )
+                # Preserve holes.
+                for interior in polygon.interiors:
+                    hole_coords = list(interior.coords)
+                    if len(hole_coords) < 3:
+                        continue
+                    hole_codes = (
+                        [MPath.MOVETO]
+                        + [MPath.LINETO] * (len(hole_coords) - 2)
+                        + [MPath.CLOSEPOLY]
+                    )
+                    ax.add_patch(
+                        PathPatch(
+                            MPath(hole_coords, hole_codes),
+                            facecolor=facecolor,
+                            edgecolor=edgecolor,
+                            linewidth=linewidth,
+                            linestyle=linestyle,
+                            zorder=zorder,
+                        )
+                    )
+                return
+
+            if isinstance(polygon, (MultiPolygon, GeometryCollection)):
+                for geom in polygon.geoms:
+                    add_polygon(
+                        ax,
+                        geom,
+                        facecolor=facecolor,
+                        edgecolor=edgecolor,
+                        linewidth=linewidth,
+                        linestyle=linestyle,
+                        zorder=zorder,
+                    )
+
+        fig, axes = plt.subplots(1, 3, figsize=(19, 7), constrained_layout=True)
+        ax1, ax2, ax3 = axes
+
+        for ax in axes:
+            ax.set_aspect("equal")
+            ax.set_facecolor("#f5f5f0")
+
+        target = layout.target_polygon
+
+        # ------------------------------------------------------------------
+        # PANEL 1 — preserve the existing visual meaning:
+        # full landed scrap + waste + red physical cut lines.
+        # ------------------------------------------------------------------
+        if target is not None and not target.is_empty:
+            add_polygon(
+                ax1, target,
+                facecolor="#ddeeff",
+                edgecolor="#2266cc",
+                linewidth=2.0,
+                zorder=1,
+            )
+
+        for i, pp in enumerate(layout.placed_pieces):
+            c = colors[i]
+
+            if pp.intersection_with_target is not None and not pp.intersection_with_target.is_empty:
+                add_polygon(
+                    ax1,
+                    pp.intersection_with_target,
+                    facecolor=(*c[:3], 0.75),
+                    edgecolor="k",
+                    linewidth=0.6,
+                    zorder=2,
+                )
+
+            if pp.waste_polygon is not None and not pp.waste_polygon.is_empty:
+                add_polygon(
+                    ax1,
+                    pp.waste_polygon,
+                    facecolor=(1.0, 0.3, 0.3, 0.25),
+                    edgecolor=(0.7, 0.0, 0.0),
+                    linewidth=0.5,
+                    linestyle="--",
+                    zorder=2,
+                )
+
+            for cl in pp.cut_lines:
+                xs, ys = cl.geometry.xy
+                ax1.plot(
+                    xs, ys,
+                    color="red",
+                    linewidth=1.8,
+                    zorder=5,
+                    solid_capstyle="round",
+                )
+
+            if pp.intersection_with_target is not None and not pp.intersection_with_target.is_empty:
+                cx, cy = pp.intersection_with_target.centroid.coords[0]
+                ax1.text(
+                    cx, cy,
+                    pp.piece.piece_id.replace("_", "\n"),
+                    ha="center", va="center", fontsize=6,
+                    color="#222222", zorder=6,
+                )
+
+        if layout.remaining_target is not None and not layout.remaining_target.is_empty:
+            add_polygon(
+                ax1,
+                layout.remaining_target,
+                facecolor=(1.0, 0.65, 0.0, 0.20),
+                edgecolor=(0.8, 0.4, 0.0),
+                linewidth=0.8,
+                zorder=3,
+            )
+
+        ax1.set_title(
+            f"1. Scrap Placement + Cut Lines\n"
+            f"Scale {result.scale_factor:.0%} | Score {result.score:.4f} | "
+            f"Cuts {layout.total_cuts} | Coverage {layout.coverage_ratio * 100:.1f}% | "
+            f"Waste {layout.total_waste_area / max(target.area if target else 1.0, 1e-9) * 100:.1f}%",
+            fontsize=10,
         )
 
-        profile_count = int(validation.get("profile_count", 0))
-        min_clearance = validation.get("minimum_clearance")
-
-        metric_cols = st.columns(4)
-
-        with metric_cols[0]:
-            st.metric("Status", "PASS" if validation["valid"] else "CHECK")
-
-        with metric_cols[1]:
-            st.metric("Profiles", profile_count)
-
-        with metric_cols[2]:
-            open_profiles = int(validation.get("open_profiles", 0))
-            st.metric("Open Profiles", open_profiles)
-
-        with metric_cols[3]:
-            duplicate_edges = int(validation.get("duplicate_edges", 0))
-            st.metric("Duplicate Edges", duplicate_edges)
-
-        if min_clearance is not None:
-            st.caption(
-                f"Minimum piece clearance found: {float(min_clearance):.6f} "
-                "world units."
+        # ------------------------------------------------------------------
+        # PANEL 2 — this is the requested view:
+        # only the FINAL CUT PIECES, in their exact placement, as red outlines
+        # with NO colour fill.  The target is only a neutral reference shape.
+        # The red outlines are the boundaries of the actual pieces after cut.
+        # ------------------------------------------------------------------
+        if target is not None and not target.is_empty:
+            add_polygon(
+                ax2,
+                target,
+                facecolor="#f5f5f0",
+                edgecolor="#222222",
+                linewidth=1.8,
+                zorder=1,
             )
 
-        messages = validation.get("messages", [])
+        for i, pp in enumerate(layout.placed_pieces):
+            piece_geom = pp.transformed_polygon
+            if piece_geom is None or piece_geom.is_empty:
+                continue
 
-        if validation["valid"]:
-            st.success(
-                "DXF validation passed: profiles are closed and valid, "
-                "no duplicate edges were found, and the piece-clearance "
-                "check passed."
+            # No fill. Dashed red outline — same shape/position as Panel 1.
+            add_polygon(
+                ax2,
+                piece_geom,
+                facecolor="none",
+                edgecolor="red",
+                linewidth=1.2,
+                linestyle="--",
+                zorder=4,
             )
-        else:
-            st.warning("DXF validation found geometry issues.")
-            for message in messages:
-                st.write(f"• {message}")
+
+            for cl in pp.cut_lines:
+                xs, ys = cl.geometry.xy
+                ax2.plot(
+                    xs, ys,
+                    color="red",
+                    linewidth=1.2,
+                    zorder=5,
+                    solid_capstyle="round",
+                )
+
+        ax2.set_title(
+            "2. Target Silhouette with Scrap Placement Lines\n"
+            "Same scrap pieces/positions as Panel 1 | outlines + cut lines only",
+            fontsize=10,
+        )
+        # ------------------------------------------------------------------
+        # PANEL 3 — preserve the existing clean final kept-piece view.
+        # ------------------------------------------------------------------
+        if target is not None and not target.is_empty:
+            add_polygon(
+                ax3,
+                target,
+                facecolor="#f5f5f0",
+                edgecolor="#222222",
+                linewidth=1.2,
+                zorder=1,
+            )
+
+        for i, pp in enumerate(layout.placed_pieces):
+            piece_geom = pp.intersection_with_target
+            if piece_geom is None or piece_geom.is_empty:
+                continue
+            add_polygon(
+                ax3,
+                piece_geom,
+                facecolor=(*colors[i][:3], 1.0),
+                edgecolor="black",
+                linewidth=0.7,
+                zorder=2,
+            )
+            cx, cy = piece_geom.centroid.coords[0]
+            ax3.text(
+                cx, cy,
+                pp.piece.piece_id.replace("_", "\n"),
+                ha="center", va="center", fontsize=6,
+                color="#222222", zorder=5,
+            )
+
+        ax3.set_title(
+            "3. Final Kept Pieces\n"
+            "Only the retained pieces inside the target",
+            fontsize=10,
+        )
+
+        for ax in axes:
+            ax.autoscale_view()
+            ax.margins(0.05)
+
+        fig.suptitle("Winning Layout — Three-Stage Cutting View", fontsize=13)
+        fig.savefig(out_path, dpi=150, bbox_inches="tight")
+        plt.close(fig)
 
     except Exception as exc:
-        # Validation must never alter the existing export/run behaviour.
-        st.info(f"DXF validation could not be displayed: {exc}")
+        print(f"Three-stage layout visualisation failed: {exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -617,7 +798,7 @@ with st.sidebar:
 
     inventory_source = st.radio(
         "Inventory source",
-        ["Existing JSON inventory", "ScrapWMS database"],
+        ["SQLite inventory", "ScrapWMS database"],
         index=0,
     )
 
@@ -661,6 +842,27 @@ with st.sidebar:
             type="secondary",
             key="process_scrapwms",
         )
+
+    # -------------------------------------------------------------------
+    # Conversational AI generation mode
+    # The end user explicitly chooses the backend.
+    # There is no automatic switching between Online and Offline modes.
+    # -------------------------------------------------------------------
+    ai_generation_choice = st.radio(
+        "AI Generation",
+        [
+            "Online Generation (Nemotron)",
+            "Offline Generation (LiteRT-LM)",
+        ],
+        index=0,
+        key="ai_generation_choice",
+    )
+
+    ai_generation_backend = (
+        "online"
+        if ai_generation_choice == "Online Generation (Nemotron)"
+        else "offline"
+    )
 
     mode = st.radio("Input mode",
                     ["Existing image", "SDXL-Turbo", "SDXL (full)"],)
@@ -810,7 +1012,8 @@ if user_message:
 
     try:
         ai_reply = chat_with_ai(
-            st.session_state.chat_messages
+            st.session_state.chat_messages,
+            backend=ai_generation_backend,
         )
 
         if ai_reply.startswith("FINAL_PROMPT:"):
@@ -953,7 +1156,10 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
         if inventory_source == "ScrapWMS database":
             inventory = list(wms_inventory)
         else:
-            inventory = load_inventory_from_folder(bounds=BOUNDS) or build_inventory()
+            inventory = load_inventory_from_sqlite(
+                BASE_DIR / "scrap_inventory.db",
+                bounds=BOUNDS,
+            ) or build_inventory()
 
         optimizer = MultiScaleOptimizer(
             inventory=inventory,
@@ -967,13 +1173,13 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
 
         optimizer.run(target_norm)
 
-        best = select_best_deliverable(optimizer.all_results)
+        selector = BestLayoutSelector()
+        selector.add_all(optimizer.all_results)
+
+        best = selector.best()
 
         if best is None:
             continue
-
-        selector = BestLayoutSelector()
-        selector.add_all(optimizer.all_results)
 
         print(
             f"Selected scale={best.scale_factor:.0%} | "
@@ -982,7 +1188,7 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
             f"fitness={best.score:.4f}"
         )
 
-        visualize(
+        save_three_stage_layout(
             best,
             out_path=str(BASE_DIR / f"output_layout_{idx+1}.png")
         )
@@ -1118,15 +1324,9 @@ if results:
             f"Cuts: **{cuts}**"
         )
 
-        # Keep each candidate's validation immediately with its own DXF.
         candidate_dxf = BASE_DIR / f"best_layout_{idx + 1}.dxf"
 
         if candidate_dxf.exists():
-            st.markdown(
-                f"**Candidate {idx + 1} — CAD / DXF Validation**"
-            )
-            show_dxf_validation(candidate_dxf)
-
             st.download_button(
                 f"Download Candidate {idx + 1} DXF",
                 data=candidate_dxf.read_bytes(),
@@ -1201,11 +1401,11 @@ for i in range(max(len(layout_images), len(clean_layout_images))):
     st.divider()
     if i < len(layout_images):
         st.subheader(f"Layout {i+1}")
-        st.image(str(layout_images[i]), width=660)
+        st.image(str(layout_images[i]), width=1100)
     
     if i < len(clean_layout_images):
         st.subheader(f"Clean Layout {i+1} — Scrap Pieces Only")
-        st.image(str(clean_layout_images[i]), width=480)
+        st.image(str(clean_layout_images[i]), width=320)
 
 for i, img in enumerate(score_images):
 
