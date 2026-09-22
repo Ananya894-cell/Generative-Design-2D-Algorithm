@@ -1,46 +1,79 @@
 {
   "piece_id": "scrap_wms_batch_3_scrap_9_polygon_2",
-  "rotation_degrees": 0,
-  "position_dx": -545.591,
-  "position_dy": 315.868,
-  "covered_area_world": 1038.624,
-  "covered_area_cm2": 1.154,
-  "waste_area_world": 22836.995,
-  "waste_area_cm2": 25.3744,
-  "num_cuts": 1,
-  "total_cut_length_world": 88.232,
-  "total_cut_length_cm": 2.9411,
+  "rotation_degrees": 45,
+  "position_dx": -395.203,
+  "position_dy": 164.938,
+  "covered_area_world": 6720.109,
+  "covered_area_cm2": 7.4668,
+  "waste_area_world": 34446.282,
+  "waste_area_cm2": 38.2736,
+  "num_cuts": 2,
+  "total_cut_length_world": 413.981,
+  "total_cut_length_cm": 13.7994,
   "cuts": [
     {
       "cut_index": 0,
-      "length_world": 88.2319,
-      "length_cm": 2.9411,
+      "length_world": 389.4039,
+      "length_cm": 12.9801,
       "is_straight": false,
-      "num_vertices": 6,
+      "num_vertices": 9,
       "coordinates_world": [
         [
-          283.073,
-          315.868
+          274.6,
+          333.524
         ],
         [
-          278.278,
-          332.779
+          300.229,
+          301.945
         ],
         [
-          285.714,
+          320.824,
+          335.812
+        ],
+        [
+          307.094,
+          293.249
+        ],
+        [
+          359.725,
+          338.101
+        ],
+        [
+          416.934,
           350.0
         ],
         [
-          311.546,
-          350.0
+          416.934,
+          316.59
         ],
         [
-          319.765,
-          329.648
+          374.371,
+          264.416
         ],
         [
-          318.538,
-          325.72
+          381.178,
+          229.017
+        ]
+      ]
+    },
+    {
+      "cut_index": 1,
+      "length_world": 24.5772,
+      "length_cm": 0.8192,
+      "is_straight": false,
+      "num_vertices": 3,
+      "coordinates_world": [
+        [
+          284.338,
+          310.959
+        ],
+        [
+          276.604,
+          328.881
+        ],
+        [
+          274.6,
+          333.524
         ]
       ]
     }

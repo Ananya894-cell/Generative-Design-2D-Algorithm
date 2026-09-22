@@ -1,112 +1,34 @@
 {
   "piece_id": "scrap_wms_batch_2_scrap_6_rectangle_1",
-  "rotation_degrees": 315,
-  "position_dx": -61.491,
-  "position_dy": 85.513,
-  "covered_area_world": 33870.468,
-  "covered_area_cm2": 37.6339,
-  "waste_area_world": 9842.485,
-  "waste_area_cm2": 10.9361,
-  "num_cuts": 3,
-  "total_cut_length_world": 725.422,
-  "total_cut_length_cm": 24.1807,
+  "rotation_degrees": 0,
+  "position_dx": -185.285,
+  "position_dy": 284.953,
+  "covered_area_world": 682.962,
+  "covered_area_cm2": 0.7588,
+  "waste_area_world": 38500.747,
+  "waste_area_cm2": 42.7786,
+  "num_cuts": 1,
+  "total_cut_length_world": 51.208,
+  "total_cut_length_cm": 1.7069,
   "cuts": [
     {
       "cut_index": 0,
-      "length_world": 438.9796,
-      "length_cm": 14.6327,
-      "is_straight": false,
-      "num_vertices": 9,
-      "coordinates_world": [
-        [
-          324.518,
-          126.268
-        ],
-        [
-          312.27,
-          136.247
-        ],
-        [
-          220.757,
-          132.669
-        ],
-        [
-          184.969,
-          147.495
-        ],
-        [
-          181.902,
-          204.243
-        ],
-        [
-          204.908,
-          257.413
-        ],
-        [
-          246.83,
-          282.975
-        ],
-        [
-          306.135,
-          279.397
-        ],
-        [
-          247.13,
-          316.275
-        ]
-      ]
-    },
-    {
-      "cut_index": 1,
-      "length_world": 9.4775,
-      "length_cm": 0.3159,
+      "length_world": 51.2079,
+      "length_cm": 1.7069,
       "is_straight": false,
       "num_vertices": 3,
       "coordinates_world": [
         [
-          284.042,
-          358.062
+          233.839,
+          286.248
         ],
         [
-          288.241,
-          357.106
+          259.635,
+          321.615
         ],
         [
-          287.743,
-          362.253
-        ]
-      ]
-    },
-    {
-      "cut_index": 2,
-      "length_world": 276.9649,
-      "length_cm": 9.2322,
-      "is_straight": false,
-      "num_vertices": 6,
-      "coordinates_world": [
-        [
-          298.403,
-          374.32
-        ],
-        [
-          339.366,
-          312.117
-        ],
-        [
-          397.648,
-          289.11
-        ],
-        [
-          418.098,
-          241.564
-        ],
-        [
-          390.491,
-          218.558
-        ],
-        [
-          369.776,
-          170.718
+          265.299,
+          326.428
         ]
       ]
     }

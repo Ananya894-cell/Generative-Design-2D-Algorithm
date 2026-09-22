@@ -117,7 +117,7 @@ MIN_COVERAGE_ABS = 1.0
 # Reject placements that keep only a tiny sliver of the landed scrap during
 # the normal pass. Near completion the rule is relaxed because the last
 # residual corner may legitimately require a small piece.
-MIN_PLACEMENT_EFFICIENCY = 0.60
+MIN_PLACEMENT_EFFICIENCY = 0.65
 
 # Preserved whole-piece/no-cut behaviour.
 WHOLE_PIECE_MIN_CONTAINMENT = 0.985
@@ -451,17 +451,16 @@ class GreedyPlacementEngine:
         # PASS 2: fill disconnected residual regions.
         # ScrapWMS intentionally leaves small clearance gaps between source scraps;
         # its residual pass is therefore not allowed to close those gaps again.
-        if (
-            available
-            and self._has_coverage_left(layout)
-            and not self._is_scrap_wms_inventory
-        ):
-            logger.info("Starting secondary residual gap-filling pass...")
-            layout, available, covered_union = self._fill_residual_gaps(
-                layout,
-                available,
-                covered_union,
-            )
+                if (
+                    available
+                    and self._has_coverage_left(layout)
+                ):
+                    logger.info("Starting secondary residual gap-filling pass...")
+                    layout, available, covered_union = self._fill_residual_gaps(
+                        layout,
+                        available,
+                        covered_union,
+                    )
 
         # PASS 3: hard overlap cleanup.
         layout = self._enforce_no_overlap(layout)

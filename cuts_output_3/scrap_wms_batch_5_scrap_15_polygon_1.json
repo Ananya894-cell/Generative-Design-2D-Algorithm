@@ -1,71 +1,59 @@
 {
   "piece_id": "scrap_wms_batch_5_scrap_15_polygon_1",
-  "rotation_degrees": 45,
-  "position_dx": -665.497,
-  "position_dy": 96.885,
-  "covered_area_world": 6618.277,
-  "covered_area_cm2": 7.3536,
-  "waste_area_world": 7563.888,
-  "waste_area_cm2": 8.4043,
+  "rotation_degrees": 0,
+  "position_dx": -481.096,
+  "position_dy": 210.181,
+  "covered_area_world": 13274.967,
+  "covered_area_cm2": 14.75,
+  "waste_area_world": 1583.929,
+  "waste_area_cm2": 1.7599,
   "num_cuts": 2,
-  "total_cut_length_world": 291.147,
-  "total_cut_length_cm": 9.7049,
+  "total_cut_length_world": 211.927,
+  "total_cut_length_cm": 7.0642,
   "cuts": [
     {
       "cut_index": 0,
-      "length_world": 96.7387,
-      "length_cm": 3.2246,
+      "length_world": 118.5077,
+      "length_cm": 3.9503,
       "is_straight": false,
-      "num_vertices": 4,
+      "num_vertices": 3,
       "coordinates_world": [
         [
-          282.722,
-          176.554
+          342.355,
+          332.38
         ],
         [
-          269.298,
-          149.123
+          388.079,
+          386.755
         ],
         [
-          230.373,
-          148.575
-        ],
-        [
-          216.667,
-          125.0
+          434.886,
+          394.622
         ]
       ]
     },
     {
       "cut_index": 1,
-      "length_world": 194.4083,
-      "length_cm": 6.4803,
+      "length_world": 93.419,
+      "length_cm": 3.114,
       "is_straight": false,
-      "num_vertices": 6,
+      "num_vertices": 4,
       "coordinates_world": [
         [
-          216.667,
-          125.0
+          443.645,
+          303.861
         ],
         [
-          221.601,
-          161.732
+          437.748,
+          279.47
         ],
         [
-          193.092,
-          211.623
+          410.596,
+          260.927
         ],
         [
-          213.925,
-          251.645
-        ],
-        [
-          187.61,
-          263.706
-        ],
-        [
-          182.379,
-          288.988
+          419.868,
+          226.716
         ]
       ]
     }

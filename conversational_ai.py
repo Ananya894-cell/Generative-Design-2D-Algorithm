@@ -17,6 +17,19 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 #MODEL = "google/gemini-2.5-flash"#
 MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
 
+# OpenRouter-level model fallback. The primary model remains unchanged; the
+# fallback is used only when the primary model/provider cannot return a
+# response. This does not add latency to successful primary requests.
+OPENROUTER_FALLBACK_MODELS = [
+    MODEL,
+    "nvidia/nemotron-3.5-lightning:free",
+]
+
+# One application-level retry is used only when OpenRouter returns an unusable
+# response after its own provider/model routing. Normal successful requests
+# still make exactly one HTTP request.
+OPENROUTER_MAX_ATTEMPTS = 2
+
 # ------------------------------------------------------------
 # Generation backends
 # ------------------------------------------------------------
@@ -534,7 +547,12 @@ def call_openrouter(messages):
     }
 
     payload = {
+        # Keep Nemotron 3 Ultra as the primary model.
         "model": MODEL,
+        # OpenRouter will try the listed models in order only when the primary
+        # model/provider cannot serve the request. Normal successful requests
+        # still use MODEL exactly as before.
+        "models": OPENROUTER_FALLBACK_MODELS,
         "messages": [
             {
                 "role": "system",
@@ -544,81 +562,125 @@ def call_openrouter(messages):
         "temperature": 0.0,
         # The UI only needs one short question + four examples.
         "max_tokens": 96,
-        # Nemotron is being used only for concise question generation, so
-        # disable unnecessary reasoning for this stage.
+        # Disable unnecessary reasoning for this short question-generation
+        # stage.
         "reasoning": {
             "effort": "none",
         },
     }
 
-    try:
-        response = _openrouter_session.post(
-            OPENROUTER_URL,
-            headers=headers,
-            json=payload,
-            timeout=(3.0, 15.0),
-        )
-        response.raise_for_status()
+    last_error = None
 
-    except requests.exceptions.Timeout as error:
-        raise RuntimeError(
-            "OpenRouter request timed out. "
-            "Please check the connection or select Offline Generation."
-        ) from error
-
-    except requests.exceptions.HTTPError as error:
-        status_code = (
-            error.response.status_code
-            if error.response is not None
-            else "unknown"
-        )
-
+    for attempt in range(OPENROUTER_MAX_ATTEMPTS):
         try:
-            details = error.response.json()
-        except Exception:
-            details = str(error)
+            response = _openrouter_session.post(
+                OPENROUTER_URL,
+                headers=headers,
+                json=payload,
+                timeout=(3.0, 15.0),
+            )
+            response.raise_for_status()
 
-        raise RuntimeError(
-            f"OpenRouter request failed "
-            f"(HTTP {status_code}): {details}"
-        ) from error
+            try:
+                data = response.json()
+            except ValueError as error:
+                last_error = RuntimeError(
+                    "OpenRouter returned invalid JSON."
+                )
+                if attempt + 1 >= OPENROUTER_MAX_ATTEMPTS:
+                    raise last_error from error
+                print("[AI] OpenRouter returned invalid JSON; retrying...")
+                continue
 
-    except requests.exceptions.RequestException as error:
-        raise RuntimeError(
-            f"OpenRouter request failed: {error}"
-        ) from error
+            choices = data.get("choices")
+            if not isinstance(choices, list) or not choices:
+                # Preserve the useful provider/API details in the terminal,
+                # but do not let this condition crash the Streamlit UI.
+                detail = data.get("error") or data.get("message") or data
+                last_error = RuntimeError(
+                    f"OpenRouter returned no response choices: {detail}"
+                )
+                if attempt + 1 >= OPENROUTER_MAX_ATTEMPTS:
+                    raise last_error
+                print("[AI] OpenRouter returned no choices; retrying...")
+                continue
 
-    try:
-        data = response.json()
-    except ValueError as error:
-        raise RuntimeError(
-            "OpenRouter returned invalid JSON."
-        ) from error
+            message = choices[0].get("message", {})
+            reply = ""
 
-    if "choices" not in data or not data["choices"]:
-        raise RuntimeError(
-            "OpenRouter returned no response choices."
-        )
+            if isinstance(message.get("content"), str):
+                reply = message["content"]
 
-    message = data["choices"][0].get("message", {})
-    reply = ""
+            elif isinstance(message.get("content"), list):
+                for part in message["content"]:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        reply += part.get("text", "")
 
-    if isinstance(message.get("content"), str):
-        reply = message["content"]
+            reply = reply.strip()
 
-    elif isinstance(message.get("content"), list):
-        for part in message["content"]:
-            if isinstance(part, dict) and part.get("type") == "text":
-                reply += part.get("text", "")
+            if reply:
+                return reply
 
-    reply = reply.strip()
+            last_error = RuntimeError(
+                "OpenRouter returned an empty response."
+            )
+            if attempt + 1 >= OPENROUTER_MAX_ATTEMPTS:
+                raise last_error
+            print("[AI] OpenRouter returned an empty response; retrying...")
 
-    if not reply:
-        raise RuntimeError(
-            "The AI returned an empty response."
-        )
+        except requests.exceptions.Timeout as error:
+            last_error = RuntimeError(
+                "OpenRouter request timed out. "
+                "Please check the connection or try again."
+            )
+            if attempt + 1 >= OPENROUTER_MAX_ATTEMPTS:
+                raise last_error from error
+            print("[AI] OpenRouter timed out; retrying...")
 
-    return reply
+        except requests.exceptions.HTTPError as error:
+            status_code = (
+                error.response.status_code
+                if error.response is not None
+                else "unknown"
+            )
+
+            try:
+                details = error.response.json() if error.response is not None else str(error)
+            except Exception:
+                details = str(error)
+
+            last_error = RuntimeError(
+                f"OpenRouter request failed (HTTP {status_code}): {details}"
+            )
+
+            # Authentication/request-shape errors will not be fixed by a retry.
+            if status_code in (400, 401, 403, 404, 422):
+                raise last_error from error
+
+            if attempt + 1 >= OPENROUTER_MAX_ATTEMPTS:
+                raise last_error from error
+
+            print(f"[AI] OpenRouter HTTP {status_code}; retrying...")
+
+        except requests.exceptions.RequestException as error:
+            last_error = RuntimeError(
+                f"OpenRouter request failed: {error}"
+            )
+            if attempt + 1 >= OPENROUTER_MAX_ATTEMPTS:
+                raise last_error from error
+            print("[AI] OpenRouter request failed; retrying...")
+
+        except RuntimeError:
+            # RuntimeError from response validation. Retry once, then surface
+            # it to chat_with_ai(), which will use the existing deterministic
+            # object-specific fallback instead of showing a UI error.
+            if attempt + 1 >= OPENROUTER_MAX_ATTEMPTS:
+                raise
+
+    if last_error is not None:
+        raise last_error
+
+    raise RuntimeError("OpenRouter request did not return a usable response.")
 
 
 # ============================================================
@@ -1501,11 +1563,12 @@ def chat_with_ai(messages, backend="online"):
         )
 
     except Exception as error:
-        print("\n==============================")
-        print("AI GENERATION ERROR")
+        # Keep the selected backend and all normal conversation behavior
+        # unchanged. Only a failed/malformed backend response uses the
+        # existing deterministic object-specific fallback so the UI does not
+        # display a conversational-AI error.
+        print("\n[AI] Selected generation backend failed.")
         print(error)
-        print("==============================\n")
-        # No backend fallback is performed. The selected backend remains
-        # the only backend used for this turn.
-        raise
+        print("[AI] Using existing deterministic fallback question.")
+        return fallback_question(messages)
 

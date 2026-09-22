@@ -1,86 +1,55 @@
 {
   "piece_id": "scrap_wms_batch_3_scrap_7_polygon_1",
-  "rotation_degrees": 225,
-  "position_dx": -499.088,
-  "position_dy": 119.122,
-  "covered_area_world": 8428.818,
-  "covered_area_cm2": 9.3654,
-  "waste_area_world": 10985.715,
-  "waste_area_cm2": 12.2063,
-  "num_cuts": 1,
-  "total_cut_length_world": 366.09,
-  "total_cut_length_cm": 12.203,
+  "rotation_degrees": 90,
+  "position_dx": -446.736,
+  "position_dy": 179.808,
+  "covered_area_world": 18165.309,
+  "covered_area_cm2": 20.1837,
+  "waste_area_world": 651.361,
+  "waste_area_cm2": 0.7237,
+  "num_cuts": 2,
+  "total_cut_length_world": 133.793,
+  "total_cut_length_cm": 4.4598,
   "cuts": [
     {
       "cut_index": 0,
-      "length_world": 366.0896,
-      "length_cm": 12.203,
+      "length_world": 55.7259,
+      "length_cm": 1.8575,
       "is_straight": false,
-      "num_vertices": 16,
+      "num_vertices": 3,
       "coordinates_world": [
         [
-          364.941,
-          265.582
+          424.219,
+          323.12
         ],
         [
-          373.404,
-          244.894
+          454.848,
+          278.788
         ],
         [
-          367.021,
-          227.872
+          454.848,
+          276.946
+        ]
+      ]
+    },
+    {
+      "cut_index": 1,
+      "length_world": 78.0671,
+      "length_cm": 2.6022,
+      "is_straight": false,
+      "num_vertices": 3,
+      "coordinates_world": [
+        [
+          442.994,
+          226.75
         ],
         [
-          349.149,
-          230.0
+          426.364,
+          247.273
         ],
         [
-          345.319,
-          217.234
-        ],
-        [
-          364.043,
-          182.34
-        ],
-        [
-          361.915,
-          168.298
-        ],
-        [
-          324.894,
-          150.0
-        ],
-        [
-          305.319,
-          154.681
-        ],
-        [
-          312.553,
-          179.362
-        ],
-        [
-          281.915,
-          165.745
-        ],
-        [
-          266.17,
-          170.0
-        ],
-        [
-          270.426,
-          186.17
-        ],
-        [
-          290.851,
-          197.66
-        ],
-        [
-          286.596,
-          246.17
-        ],
-        [
-          276.843,
-          257.03
+          406.855,
+          199.446
         ]
       ]
     }
