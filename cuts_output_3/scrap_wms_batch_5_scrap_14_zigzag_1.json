@@ -1,34 +1,30 @@
 {
   "piece_id": "scrap_wms_batch_5_scrap_14_zigzag_1",
-  "rotation_degrees": 45,
-  "position_dx": -214.635,
-  "position_dy": 280.306,
-  "covered_area_world": 241.678,
-  "covered_area_cm2": 0.2685,
-  "waste_area_world": 23562.249,
-  "waste_area_cm2": 26.1803,
+  "rotation_degrees": 0,
+  "position_dx": -6.127,
+  "position_dy": 270.614,
+  "covered_area_world": 33.088,
+  "covered_area_cm2": 0.0368,
+  "waste_area_world": 27643.122,
+  "waste_area_cm2": 30.7146,
   "num_cuts": 1,
-  "total_cut_length_world": 55.988,
-  "total_cut_length_cm": 1.8663,
+  "total_cut_length_world": 7.749,
+  "total_cut_length_cm": 0.2583,
   "cuts": [
     {
       "cut_index": 0,
-      "length_world": 55.9876,
-      "length_cm": 1.8663,
-      "is_straight": false,
-      "num_vertices": 3,
+      "length_world": 7.7491,
+      "length_cm": 0.2583,
+      "is_straight": true,
+      "num_vertices": 2,
       "coordinates_world": [
         [
-          286.288,
-          277.701
+          341.138,
+          279.09
         ],
         [
-          280.263,
-          306.053
-        ],
-        [
-          296.011,
-          284.118
+          348.864,
+          279.685
         ]
       ]
     }

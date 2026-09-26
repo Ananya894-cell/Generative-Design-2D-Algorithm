@@ -1,92 +1,30 @@
 {
   "piece_id": "scrap_batch_02_scrap_7",
-  "rotation_degrees": 270,
-  "position_dx": 168.05,
-  "position_dy": 218.981,
-  "covered_area_world": 10061.047,
-  "covered_area_cm2": 11.1789,
-  "waste_area_world": 3064.723,
-  "waste_area_cm2": 3.4052,
-  "num_cuts": 3,
-  "total_cut_length_world": 312.405,
-  "total_cut_length_cm": 10.4135,
+  "rotation_degrees": 90,
+  "position_dx": 243.544,
+  "position_dy": 207.576,
+  "covered_area_world": 85.589,
+  "covered_area_cm2": 0.0951,
+  "waste_area_world": 13040.181,
+  "waste_area_cm2": 14.4891,
+  "num_cuts": 1,
+  "total_cut_length_world": 18.892,
+  "total_cut_length_cm": 0.6297,
   "cuts": [
     {
       "cut_index": 0,
-      "length_world": 223.0028,
-      "length_cm": 7.4334,
-      "is_straight": false,
-      "num_vertices": 7,
+      "length_world": 18.8918,
+      "length_cm": 0.6297,
+      "is_straight": true,
+      "num_vertices": 2,
       "coordinates_world": [
         [
-          284.189,
-          350.0
+          361.282,
+          206.885
         ],
         [
-          321.15,
-          340.554
-        ],
-        [
-          347.844,
-          303.593
-        ],
-        [
-          360.164,
-          330.287
-        ],
-        [
-          391.786,
-          348.768
-        ],
-        [
-          369.199,
-          296.201
-        ],
-        [
-          382.854,
-          287.822
-        ]
-      ]
-    },
-    {
-      "cut_index": 1,
-      "length_world": 13.4513,
-      "length_cm": 0.4484,
-      "is_straight": false,
-      "num_vertices": 3,
-      "coordinates_world": [
-        [
-          344.361,
-          151.286
-        ],
-        [
-          343.458,
-          151.271
-        ],
-        [
-          330.911,
-          151.068
-        ]
-      ]
-    },
-    {
-      "cut_index": 2,
-      "length_world": 75.9509,
-      "length_cm": 2.5317,
-      "is_straight": false,
-      "num_vertices": 3,
-      "coordinates_world": [
-        [
-          301.289,
-          277.193
-        ],
-        [
-          327.31,
-          276.078
-        ],
-        [
-          293.032,
-          312.349
+          365.309,
+          188.427
         ]
       ]
     }

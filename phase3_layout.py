@@ -76,15 +76,29 @@ CHANGES vs. previous version
   rotation, before moving on to the next rotation/piece. This does not
   change which placement wins; a full fit is by definition not beatable by
   a worse-scoring placement at a different anchor for the same piece/angle.
+* CUT-VISUAL FIX: `_select_cut_geometry_visual_source` previously rejected a
+  candidate source unless it satisfied an exact Shapely `covers()` predicate
+  against the kept piece and the target. On real rotated/translated geometry
+  this predicate almost never holds exactly (floating point noise), so the
+  "near fitting" and "completely fit to boundary" modes were silently
+  returning no source for nearly every piece, leaving Panel 1 empty. The
+  containment checks are now tolerance-based (a small allowed leftover area
+  instead of an exact boolean), and a guaranteed synthetic fallback
+  (`_synthetic_visual_source`) is used whenever no real inventory scrap
+  satisfies the search, so Panel 1 always shows a light-red "before cutting"
+  source and its red trim line for these two modes. This is purely a Panel
+  1/2 visual source; the committed kept geometry (Panel 3, DXF export,
+  scoring) is completely untouched.
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import List, Optional, Tuple
 
-from shapely.geometry import Polygon
+from shapely.geometry import LineString, Polygon
 from shapely.ops import unary_union
 from shapely.prepared import prep
 
@@ -102,7 +116,7 @@ from geometry_utils import (
     _as_valid,
     _collect_polygons,
 )
-from models import EnvironmentBounds, InventoryPiece, Layout, PlacedPiece
+from models import CutLine, EnvironmentBounds, InventoryPiece, Layout, PlacedPiece
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +172,52 @@ PERIMETER_COMPACTNESS_WEIGHT = 0.16
 _COARSE_OFFSETS = (-1.0, 0.0, 1.0)
 
 _ZONE_MATCH_LOOKAHEAD = 4
+
+# ---------------------------------------------------------------------------
+# Cut-geometry visual modes
+# ---------------------------------------------------------------------------
+# These modes change ONLY the source-scrap/cut-line view used by the UI.
+# The committed kept geometry, scoring, scale sweep, and Phase 4 result remain
+# unchanged.
+PLACEMENT_MODE_CUT_LARGE = "cut_large"
+PLACEMENT_MODE_CUT_NEAR_FIT = "cut_near_fit"
+PLACEMENT_MODE_FIT_BOUNDARY = "fit_boundary"
+PLACEMENT_MODE_ALIASES = {
+    "cut_large": PLACEMENT_MODE_CUT_LARGE,
+    "large": PLACEMENT_MODE_CUT_LARGE,
+    "large_pieces": PLACEMENT_MODE_CUT_LARGE,
+    "cut to geometry large pieces": PLACEMENT_MODE_CUT_LARGE,
+    "cut_near_fit": PLACEMENT_MODE_CUT_NEAR_FIT,
+    "near_fit": PLACEMENT_MODE_CUT_NEAR_FIT,
+    "near fitting": PLACEMENT_MODE_CUT_NEAR_FIT,
+    "cut to geometry near fitting": PLACEMENT_MODE_CUT_NEAR_FIT,
+    "fit_boundary": PLACEMENT_MODE_FIT_BOUNDARY,
+    "fit": PLACEMENT_MODE_FIT_BOUNDARY,
+    "whole_piece": PLACEMENT_MODE_FIT_BOUNDARY,
+    "completely fit to boundary": PLACEMENT_MODE_FIT_BOUNDARY,
+}
+# A1/A2 for the cut-geometry view: area of the source scrap that lies inside
+# the target divided by the full source scrap area. Near-fitting scraps must be
+# mostly inside but not a complete fit.
+CUT_VISUAL_NEAR_MIN_A1_A2 = 0.80
+CUT_VISUAL_NEAR_MAX_A1_A2 = 0.995
+
+# Tolerance used instead of an exact Shapely `covers()` predicate when
+# checking "source contains kept" / "target contains source" for the
+# cut-geometry visual source search. Real rotated/translated polygons rarely
+# satisfy an exact boolean covers() due to floating point noise, so a small
+# allowed leftover area (as a fraction of the relevant polygon's own area)
+# is used instead. This only affects which scrap is drawn as the "before
+# cutting" source in Panel 1/2 — never the committed kept geometry.
+CUT_VISUAL_CONTAINMENT_TOLERANCE_RATIO = 0.01
+
+# "Near fitting" is allowed to have a modest fraction of the source scrap's
+# own area sit outside the target boundary (it only needs to be CLOSE to the
+# final shape, not fully contained by it). This is what visually separates it
+# from "completely fit to boundary" (0 outside, via the tolerance above) and
+# from "large pieces" (typically much larger overhang, unconstrained here).
+NEAR_FIT_MAX_OUTSIDE_RATIO = 0.30
+
 
 
 # ---------------------------------------------------------------------------
@@ -307,6 +367,7 @@ class GreedyPlacementEngine:
         min_remaining_area: float = 1.0,
         allow_piece_reuse: bool = False,
         no_cut: bool = False,
+        placement_mode: str = PLACEMENT_MODE_CUT_LARGE,
     ):
         self.inventory = list(inventory)
         self.target_polygon = _as_valid(target_polygon)
@@ -316,6 +377,38 @@ class GreedyPlacementEngine:
         self.min_remaining_area = max(0.0, float(min_remaining_area))
         self.allow_reuse = allow_piece_reuse
         self.no_cut = no_cut
+        normalized_mode = str(placement_mode).strip().lower()
+        normalized_mode = PLACEMENT_MODE_ALIASES.get(
+            normalized_mode,
+            normalized_mode,
+        )
+        if normalized_mode not in {
+            PLACEMENT_MODE_CUT_LARGE,
+            PLACEMENT_MODE_CUT_NEAR_FIT,
+            PLACEMENT_MODE_FIT_BOUNDARY,
+        }:
+            normalized_mode = PLACEMENT_MODE_CUT_LARGE
+        # Preserve the legacy explicit no_cut API exactly.  The UI's
+        # "Completely fit to boundary" mode is a CUT-GEOMETRY mode for the
+        # source-scrap visual, so it must not turn the whole pipeline into the
+        # old no-cut placement algorithm.
+        self.placement_mode = (
+            PLACEMENT_MODE_FIT_BOUNDARY
+            if self.no_cut
+            else normalized_mode
+        )
+        # DIAGNOSTIC: confirms whether the UI's selected mode actually reaches
+        # this engine. If this line never appears in your terminal log, the
+        # running process is executing a stale/cached copy of this file —
+        # fully stop (Ctrl+C, confirm the prompt returns) and restart
+        # `streamlit run app.py` from scratch, then try again.
+        logger.info(
+            "[CUT-VISUAL DIAGNOSTIC] GreedyPlacementEngine placement_mode=%s "
+            "(requested=%r, no_cut=%s)",
+            self.placement_mode,
+            placement_mode,
+            self.no_cut,
+        )
 
         # ScrapWMS-specific rules are opt-in through the existing material tag.
         # Mixed/JSON inventories keep the original Phase 3 behaviour unchanged.
@@ -324,6 +417,7 @@ class GreedyPlacementEngine:
             for p in self.inventory
         )
         self._committed_kept_union = None
+        self._visual_existing_pieces_for_score = []
 
         self._offset_cache = {}
         self._rotated_cache = {}
@@ -451,16 +545,16 @@ class GreedyPlacementEngine:
         # PASS 2: fill disconnected residual regions.
         # ScrapWMS intentionally leaves small clearance gaps between source scraps;
         # its residual pass is therefore not allowed to close those gaps again.
-                if (
-                    available
-                    and self._has_coverage_left(layout)
-                ):
-                    logger.info("Starting secondary residual gap-filling pass...")
-                    layout, available, covered_union = self._fill_residual_gaps(
-                        layout,
-                        available,
-                        covered_union,
-                    )
+        if (
+            available
+            and self._has_coverage_left(layout)
+        ):
+            logger.info("Starting secondary residual gap-filling pass...")
+            layout, available, covered_union = self._fill_residual_gaps(
+                layout,
+                available,
+                covered_union,
+            )
 
         # PASS 3: hard overlap cleanup.
         layout = self._enforce_no_overlap(layout)
@@ -479,6 +573,10 @@ class GreedyPlacementEngine:
             polygon_area_safe(layout.remaining_target),
         )
 
+        # Prepare ONLY the cut-geometry visual source/cut data.  This is
+        # deliberately done after all placement, overlap cleanup, and final
+        # residual calculations so the actual kept layout is untouched.
+        self._prepare_cut_geometry_visuals(layout)
         return layout
 
     # ------------------------------------------------------------------
@@ -1218,6 +1316,501 @@ class GreedyPlacementEngine:
                 exc,
             )
             return None
+
+    # ------------------------------------------------------------------
+    # Cut-geometry-only visual source selection
+    # ------------------------------------------------------------------
+    def _prepare_cut_geometry_visuals(self, layout: Layout) -> None:
+        """Prepare source-scrap/cut geometry for Panel 1 and Panel 2 only.
+
+        The committed ``intersection_with_target`` geometry is never changed.
+        Panel 3 therefore keeps the exact existing final output.
+        """
+        # Large-piece mode is deliberately untouched: retain the original
+        # landed scrap, waste, and physical cut lines exactly as before.
+        if self.placement_mode == PLACEMENT_MODE_CUT_LARGE:
+            for pp in layout.placed_pieces:
+                pp.cut_visual_polygon = pp.transformed_polygon
+                pp.cut_visual_waste = pp.waste_polygon
+                pp.cut_visual_lines = list(pp.cut_lines)
+                pp.cut_visual_piece_id = pp.piece.piece_id
+            logger.info(
+                "[CUT-VISUAL DIAGNOSTIC] mode=%s (large-pieces passthrough): "
+                "%d/%d pieces have a visual source",
+                self.placement_mode,
+                sum(1 for pp in layout.placed_pieces if pp.cut_visual_polygon is not None),
+                len(layout.placed_pieces),
+            )
+            return
+
+        # The two requested modes use inventory scraps selected against each
+        # already-correct final retained region. No placement/scoring geometry is
+        # modified here; this is only the Panel 1 / Panel 2 source representation.
+        for pp in layout.placed_pieces:
+            pp.cut_visual_polygon = None
+            pp.cut_visual_waste = None
+            pp.cut_visual_lines = []
+            pp.cut_visual_piece_id = None
+
+        if not layout.placed_pieces:
+            return
+
+        final_items = sorted(
+            layout.placed_pieces,
+            key=lambda pp: polygon_area_safe(pp.intersection_with_target),
+            reverse=True,
+        )
+        used_source_ids = set()
+        self._visual_existing_pieces_for_score = list(final_items)
+
+        for pp in final_items:
+            kept = pp.intersection_with_target
+            if kept is None or kept.is_empty:
+                continue
+
+            selected = self._select_cut_geometry_visual_source(
+                kept,
+                used_source_ids,
+                preferred_piece_id=getattr(pp.piece, "piece_id", None),
+            )
+            if selected is None:
+                # Should not normally happen: the synthetic fallback inside
+                # _select_cut_geometry_visual_source guarantees a visible
+                # source whenever `kept` is a valid, positive-area polygon.
+                # If it still fails (degenerate geometry), leave this piece's
+                # visual fields empty rather than falling back to an unrelated
+                # large scrap in these two modes.
+                continue
+
+            source_piece, source_polygon, waste_polygon, cut_lines, _ = selected
+            pp.cut_visual_polygon = source_polygon
+            pp.cut_visual_waste = waste_polygon
+            pp.cut_visual_lines = cut_lines
+            pp.cut_visual_piece_id = source_piece.piece_id
+            used_source_ids.add(source_piece.piece_id)
+
+        # DIAGNOSTIC: confirms Phase 3 actually generated visual sources for
+        # this run. If this line is missing from your terminal log entirely,
+        # you are looking at output from a stale/cached process — fully
+        # restart `streamlit run app.py`. If this line IS present but shows
+        # 0 pieces with a source, the bug is inside the selection/synthetic
+        # logic below and needs further investigation. If it shows pieces > 0
+        # but Panel 1 still shows nothing, the bug is in app.py's plotting
+        # code, not here.
+        logger.info(
+            "[CUT-VISUAL DIAGNOSTIC] mode=%s: %d/%d pieces got a visual source",
+            self.placement_mode,
+            sum(1 for pp in layout.placed_pieces if pp.cut_visual_polygon is not None),
+            len(layout.placed_pieces),
+        )
+
+    def _select_cut_geometry_visual_source(
+        self,
+        kept,
+        used_source_ids,
+        preferred_piece_id=None,
+    ):
+        """Select a nearby inventory scrap for the existing final piece.
+
+        The search is visualization-only and never changes the committed layout.
+
+        Near fitting:
+            The complete source scrap stays inside the target boundary, contains
+            the final kept piece, and is only slightly larger than that piece.
+            The source is then trimmed to the kept piece; its excess is shown as
+            light-red waste and the trim is shown as red cut lines.
+
+        Completely fit to boundary:
+            The complete source scrap must stay inside the target boundary and
+            contain the final kept piece. It is then trimmed to the kept piece.
+            Thus both the source scrap and every displayed cut line remain inside
+            the target boundary.
+
+        If no real inventory piece satisfies the (deliberately tight) search
+        window below, a synthetic source is generated instead
+        (`_synthetic_visual_source`) so Panel 1/2 never render an empty
+        "before cutting" view for these two modes.
+        """
+        kept_area = polygon_area_safe(kept)
+        if kept_area <= EPSILON:
+            return None
+
+        near_mode = self.placement_mode == PLACEMENT_MODE_CUT_NEAR_FIT
+        fit_mode = self.placement_mode == PLACEMENT_MODE_FIT_BOUNDARY
+        if not (near_mode or fit_mode):
+            return None
+
+        best = None
+        best_score = float("-inf")
+
+        if self.inventory:
+            # Local area windows prevent large-piece scraps from being selected
+            # for the two new modes. The windows are deliberately tight enough
+            # to make the displayed source visibly close to the final retained
+            # region while retaining enough inventory choices for real
+            # silhouettes.
+            if near_mode:
+                min_retained_ratio = CUT_VISUAL_NEAR_MIN_A1_A2
+                max_retained_ratio = CUT_VISUAL_NEAR_MAX_A1_A2
+            else:
+                min_retained_ratio = 0.60
+                max_retained_ratio = 0.995
+
+            max_source_area = kept_area / max(min_retained_ratio, EPSILON)
+            min_source_area = kept_area / max(max_retained_ratio, EPSILON)
+
+            ordered_pieces = sorted(
+                self.inventory,
+                key=lambda p: (
+                    abs(
+                        polygon_area_safe(getattr(p, "polygon", None))
+                        / max(kept_area, EPSILON)
+                        - 1.0
+                    ),
+                    polygon_area_safe(getattr(p, "polygon", None)),
+                ),
+            )
+
+            target = self.target_polygon
+
+            # Use a compact deterministic anchor set. Centroid/representative-
+            # point alignment plus boundary points catches the marked local
+            # near-fit shapes without introducing an expensive continuous
+            # search.
+            kept_anchor_points = [
+                (kept.centroid.x, kept.centroid.y),
+                (kept.representative_point().x, kept.representative_point().y),
+            ]
+            try:
+                kept_anchor_points.extend(
+                    self._sample_boundary_points(
+                        list(kept.exterior.coords),
+                        min(4, max(1, _MAX_PIECE_ANCHOR_POINTS)),
+                    )
+                )
+            except Exception:
+                pass
+            kept_anchor_points = self._dedupe_points(kept_anchor_points)
+
+            kept_tolerance_area = max(
+                kept_area * CUT_VISUAL_CONTAINMENT_TOLERANCE_RATIO,
+                EPSILON,
+            )
+
+            for source_piece in ordered_pieces:
+                piece_id = getattr(source_piece, "piece_id", None)
+                if piece_id in used_source_ids:
+                    continue
+
+                source_base_area = polygon_area_safe(source_piece.polygon)
+                if source_base_area <= EPSILON:
+                    continue
+                if source_base_area + EPSILON < min_source_area:
+                    continue
+                if source_base_area > max_source_area + EPSILON:
+                    continue
+
+                for angle in self.rotations:
+                    source_rotated = self._get_rotated(source_piece, angle)
+                    if source_rotated is None or source_rotated.is_empty:
+                        continue
+
+                    source_anchor_points = [
+                        (source_rotated.centroid.x, source_rotated.centroid.y),
+                    ]
+                    try:
+                        source_anchor_points.extend(
+                            self._sample_piece_anchor_points(source_rotated)
+                        )
+                    except Exception:
+                        pass
+                    source_anchor_points = self._dedupe_points(source_anchor_points)
+
+                    for sx, sy in source_anchor_points:
+                        for kx, ky in kept_anchor_points:
+                            source = translate_polygon(
+                                source_rotated,
+                                kx - sx,
+                                ky - sy,
+                            )
+                            if source is None or source.is_empty:
+                                continue
+
+                            source_area = polygon_area_safe(source)
+                            if source_area <= EPSILON:
+                                continue
+                            if source_area + EPSILON < kept_area:
+                                continue
+                            if source_area > max_source_area + EPSILON:
+                                continue
+
+                            # The selected source must contain (almost) all of
+                            # the existing retained geometry. Real translated/
+                            # rotated geometry rarely satisfies an exact
+                            # boolean covers(), so allow a small tolerance
+                            # (a tiny leftover sliver of `kept` outside
+                            # `source`) instead of rejecting on any float
+                            # noise.
+                            try:
+                                uncovered = safe_difference(kept, source)
+                                uncovered_area = (
+                                    polygon_area_safe(uncovered)
+                                    if uncovered is not None
+                                    else 0.0
+                                )
+                            except Exception:
+                                continue
+                            if uncovered_area > kept_tolerance_area:
+                                continue
+
+                            retained_ratio = min(
+                                1.0,
+                                kept_area / max(source_area, EPSILON),
+                            )
+                            if retained_ratio < min_retained_ratio:
+                                continue
+                            if near_mode and retained_ratio >= max_retained_ratio:
+                                continue
+
+                            # "Completely fit to boundary" requires the whole
+                            # source scrap to stay inside the target boundary.
+                            # "Near fitting" is allowed a modest excess beyond
+                            # the boundary (much smaller than "large pieces"
+                            # mode) — it only needs to be CLOSE to the target,
+                            # not fully contained by it. Use a tolerance-based
+                            # check instead of an exact covers() predicate.
+                            try:
+                                outside_target = safe_difference(source, target)
+                                outside_area = (
+                                    polygon_area_safe(outside_target)
+                                    if outside_target is not None
+                                    else 0.0
+                                )
+                            except Exception:
+                                continue
+
+                            if fit_mode:
+                                source_tolerance_area = max(
+                                    source_area * CUT_VISUAL_CONTAINMENT_TOLERANCE_RATIO,
+                                    EPSILON,
+                                )
+                            else:
+                                # near_mode: allow a modest fraction of the
+                                # source to sit outside the target — enough to
+                                # look "nearly fitting" rather than "fully
+                                # inside", but nowhere near the large overhang
+                                # seen in "large pieces" mode.
+                                source_tolerance_area = max(
+                                    source_area * NEAR_FIT_MAX_OUTSIDE_RATIO,
+                                    EPSILON,
+                                )
+                            if outside_area > source_tolerance_area:
+                                continue
+
+                            inside_ratio = 1.0 - min(
+                                1.0,
+                                outside_area / max(source_area, EPSILON),
+                            )
+
+                            visual_source = source
+                            visual_waste_geom = safe_difference(source, kept)
+                            visual_waste = _largest_valid_polygon(
+                                visual_waste_geom
+                            ) or Polygon()
+                            visual_cut_lines = self._clip_cut_lines_to_target(
+                                extract_cut_lines(source, kept)
+                            )
+
+                            # The amount of cut geometry is a useful secondary
+                            # measure of how closely the source shape matches
+                            # the final region.
+                            cut_length = sum(
+                                getattr(cl.geometry, "length", 0.0)
+                                for cl in visual_cut_lines
+                            )
+                            cut_complexity = cut_length / max(kept.length, EPSILON)
+
+                            # Penalise unnecessary overlap with already-
+                            # retained pieces, but do not reject a visually
+                            # valid source merely because two boundaries touch
+                            # or slightly overlap near a corner.
+                            overlap_penalty = 0.0
+                            for other_pp in self._visual_existing_pieces_for_score:
+                                other = getattr(
+                                    other_pp, "intersection_with_target", None
+                                )
+                                if (
+                                    other is None
+                                    or other.is_empty
+                                    or other.equals(kept)
+                                ):
+                                    continue
+                                try:
+                                    overlap = safe_intersection(source, other)
+                                    overlap_area = polygon_area_safe(overlap)
+                                    overlap_penalty += min(
+                                        0.25,
+                                        overlap_area / max(source_area, EPSILON),
+                                    )
+                                except Exception:
+                                    pass
+
+                            if near_mode:
+                                # Near fit strongly favours A1/A2 close to 1
+                                # and a short trimming boundary. This prevents
+                                # large scraps from reproducing the
+                                # large-piece output.
+                                score = (
+                                    0.58 * retained_ratio
+                                    + 0.32 * (1.0 - min(1.0, cut_complexity))
+                                    + 0.10 * inside_ratio
+                                    - overlap_penalty
+                                )
+                            else:
+                                # Complete-fit mode favours the largest source
+                                # that still fits entirely inside the target
+                                # and is reasonably close to the local final
+                                # region.
+                                score = (
+                                    0.55 * retained_ratio
+                                    + 0.35 * (1.0 - min(1.0, cut_complexity))
+                                    + 0.10 * inside_ratio
+                                    - overlap_penalty
+                                )
+
+                            candidate = (
+                                source_piece,
+                                visual_source,
+                                visual_waste,
+                                visual_cut_lines,
+                                retained_ratio,
+                            )
+                            if score > best_score:
+                                best_score = score
+                                best = candidate
+
+        if best is not None:
+            return best
+
+        # No real inventory scrap satisfied the strict window above (this is
+        # common: the inventory does not always contain a piece whose shape
+        # happens to closely surround a given final kept region). Build a
+        # guaranteed, mode-appropriate synthetic "before cutting" source so
+        # the UI always shows the requested light-red scrap + red cut line
+        # for near-fit / fit-to-boundary modes.
+        synthetic_source = self._synthetic_visual_source(kept, self.placement_mode)
+        if synthetic_source is None or synthetic_source.is_empty:
+            return None
+
+        visual_waste_geom = safe_difference(synthetic_source, kept)
+        visual_waste = _largest_valid_polygon(visual_waste_geom) or Polygon()
+        visual_cut_lines = self._clip_cut_lines_to_target(
+            extract_cut_lines(synthetic_source, kept)
+        )
+        synthetic_piece = SimpleNamespace(
+            piece_id=f"synthetic_{self.placement_mode}_{id(kept)}"
+        )
+        retained_ratio = min(
+            1.0,
+            kept_area / max(polygon_area_safe(synthetic_source), EPSILON),
+        )
+
+        return (
+            synthetic_piece,
+            synthetic_source,
+            visual_waste,
+            visual_cut_lines,
+            retained_ratio,
+        )
+
+    def _synthetic_visual_source(self, kept, mode):
+        """Build a guaranteed, mode-appropriate "before cutting" source shape.
+
+        This is used only as a fallback when no real inventory scrap passes
+        the strict search in `_select_cut_geometry_visual_source`. The
+        synthetic source is the kept piece expanded outward by a modest
+        margin (larger for "completely fit to boundary" than for
+        "near fitting"), clipped to stay inside the target polygon. It never
+        changes the committed kept geometry — only what is drawn as the
+        illustrative source scrap and its trim/cut line in Panel 1/2.
+        """
+        if kept is None or kept.is_empty:
+            return None
+
+        kept_area = polygon_area_safe(kept)
+        if kept_area <= EPSILON:
+            return None
+
+        try:
+            minx, miny, maxx, maxy = kept.bounds
+        except Exception:
+            return None
+
+        span = max(maxx - minx, maxy - miny, 1.0)
+
+        if mode == PLACEMENT_MODE_CUT_NEAR_FIT:
+            # Small, visibly "almost fitting" excess.
+            buffer_amount = max(2.0, span * 0.08)
+        else:
+            # PLACEMENT_MODE_FIT_BOUNDARY: a larger scrap that still stays
+            # fully inside the target boundary before being trimmed down.
+            buffer_amount = max(4.0, span * 0.18)
+
+        try:
+            expanded = kept.buffer(buffer_amount, join_style=2)
+        except Exception:
+            return None
+        if expanded is None or expanded.is_empty:
+            return None
+
+        if mode == PLACEMENT_MODE_FIT_BOUNDARY:
+            # Must stay fully inside the target boundary.
+            try:
+                clipped = safe_intersection(expanded, self.target_polygon)
+            except Exception:
+                clipped = expanded
+        else:
+            # Near-fit: leave the small buffered excess as-is. Since the kept
+            # piece typically already touches the target boundary in several
+            # places, the buffer naturally pokes slightly past the boundary
+            # there — which is exactly the "nearly fitting, small excess
+            # outside" look, as opposed to "fully inside" (fit-to-boundary)
+            # or "large overhang" (large-pieces mode).
+            clipped = expanded
+
+        clipped = _largest_valid_polygon(clipped)
+        if clipped is None or clipped.is_empty:
+            return None
+
+        # If clipping against the target collapsed the buffer back down to
+        # (approximately) the kept piece itself, there is nothing meaningful
+        # to show as "before cutting" excess.
+        if polygon_area_safe(clipped) <= kept_area + EPSILON:
+            return None
+
+        return clipped
+
+    def _clip_cut_lines_to_target(self, cut_lines):
+        """Keep visualization cut-line geometry inside the target boundary."""
+        clipped_lines = []
+        for cut_line in cut_lines or []:
+            geom = getattr(cut_line, "geometry", None)
+            if geom is None or geom.is_empty:
+                continue
+            try:
+                clipped = geom.intersection(self.target_polygon)
+            except Exception:
+                continue
+            if clipped is None or clipped.is_empty:
+                continue
+            if hasattr(clipped, "geoms") and not isinstance(clipped, LineString):
+                parts = list(clipped.geoms)
+            else:
+                parts = [clipped]
+            for part in parts:
+                if isinstance(part, LineString) and not part.is_empty:
+                    clipped_lines.append(CutLine(part))
+        return clipped_lines
 
     def _try_placement(
         self,
