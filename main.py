@@ -309,7 +309,9 @@ def visualize(best: FitnessResult, out_path: str = "output_layout.png") -> None:
                             color="#222222")
 
             # Uncovered residual
-            if layout.remaining_target and not layout.remaining_target.is_empty:
+            if (layout.placement_mode != "fit_boundary"
+                    and layout.remaining_target
+                    and not layout.remaining_target.is_empty):
                 if hasattr(layout.remaining_target, "exterior"):
                     ax.add_patch(_poly_patch(layout.remaining_target,
                                              facecolor=(1, 0.65, 0, 0.35),
@@ -411,7 +413,9 @@ def visualize_all(
                             ha="center", va="center", fontsize=5, zorder=6,
                             color="#222222")
 
-            if layout.remaining_target and not layout.remaining_target.is_empty:
+            if (layout.placement_mode != "fit_boundary"
+                    and layout.remaining_target
+                    and not layout.remaining_target.is_empty):
                 if hasattr(layout.remaining_target, "exterior"):
                     ax.add_patch(_poly_patch(layout.remaining_target,
                                              facecolor=(1, 0.65, 0, 0.35),

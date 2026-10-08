@@ -83,3 +83,139 @@ def test_local_search_offsets_stay_compact():
     assert len(refined) == 9
     assert (0, 0) in offsets
     assert all(abs(dx) <= 20.0 for dx, _ in offsets)
+
+
+def test_complete_fit_cut_pieces_are_disjoint_and_inside_target():
+    """Complete-fit may cut, but its visible kept pieces must never overlap."""
+    target = _as_valid(Polygon([(0, 0), (100, 0), (100, 100), (0, 100)]))
+    pieces = [
+        InventoryPiece(
+            piece_id=f"scrap-{i}",
+            polygon=_as_valid(Polygon([(0, 0), (55, 0), (55, 55), (0, 55)])),
+        )
+        for i in range(5)
+    ]
+    layout = GreedyPlacementEngine(
+        inventory=pieces,
+        target_polygon=target,
+        bounds=EnvironmentBounds(width=150, height=150),
+        rotation_candidates=[0, 90],
+        placement_mode="fit_boundary",
+        min_remaining_area=1.0,
+    ).run()
+
+    assert layout.placed_pieces
+    for i, first in enumerate(layout.placed_pieces):
+        assert target.covers(first.transformed_polygon)
+        assert first.waste_area == 0
+        for second in layout.placed_pieces[i + 1:]:
+            assert first.transformed_polygon.intersection(second.transformed_polygon).area <= 1e-6
+
+
+def test_complete_fit_places_corner_scraps_without_cutting():
+    target = _as_valid(Polygon([(0, 0), (100, 0), (100, 100), (0, 100)]))
+    pieces = [
+        InventoryPiece(
+            piece_id=f"square-{i}",
+            polygon=_as_valid(Polygon([(0, 0), (49.8, 0), (49.8, 49.8), (0, 49.8)])),
+        )
+        for i in range(4)
+    ]
+
+    layout = GreedyPlacementEngine(
+        inventory=pieces,
+        target_polygon=target,
+        bounds=EnvironmentBounds(width=150, height=150),
+        rotation_candidates=[0],
+        placement_mode="fit_boundary",
+    ).run()
+
+    assert layout.placement_mode == "fit_boundary"
+    assert len(layout.placed_pieces) == 4
+    assert layout.coverage_ratio > 0.98
+    assert layout.total_cuts == 0
+    assert layout.total_waste_area == 0
+    for i, first in enumerate(layout.placed_pieces):
+        assert target.covers(first.transformed_polygon)
+        assert first.transformed_polygon.area == first.piece.area
+        for second in layout.placed_pieces[i + 1:]:
+            assert first.transformed_polygon.intersection(second.transformed_polygon).area <= 1e-6
+
+
+def test_complete_fit_allows_scraps_to_touch_without_overlapping():
+    target = _as_valid(Polygon([(0, 0), (100, 0), (100, 100), (0, 100)]))
+    pieces = [
+        InventoryPiece(
+            piece_id=f"half-{i}",
+            polygon=_as_valid(Polygon([(0, 0), (50, 0), (50, 100), (0, 100)])),
+        )
+        for i in range(2)
+    ]
+
+    layout = GreedyPlacementEngine(
+        inventory=pieces,
+        target_polygon=target,
+        bounds=EnvironmentBounds(width=150, height=150),
+        rotation_candidates=[0],
+        placement_mode="fit_boundary",
+    ).run()
+
+    assert len(layout.placed_pieces) == 2
+    first, second = layout.placed_pieces
+    assert first.transformed_polygon.distance(second.transformed_polygon) <= 1e-6
+    assert first.transformed_polygon.intersection(second.transformed_polygon).area <= 1e-6
+    assert layout.coverage_ratio == 1.0
+
+
+def test_complete_fit_search_continues_beyond_eight_scraps():
+    target = _as_valid(Polygon([(0, 0), (100, 0), (100, 100), (0, 100)]))
+    pieces = [
+        InventoryPiece(
+            piece_id=f"square-{i}",
+            polygon=_as_valid(Polygon([(0, 0), (32.9, 0), (32.9, 32.9), (0, 32.9)])),
+        )
+        for i in range(9)
+    ]
+
+    layout = GreedyPlacementEngine(
+        inventory=pieces,
+        target_polygon=target,
+        bounds=EnvironmentBounds(width=150, height=150),
+        rotation_candidates=[0],
+        placement_mode="fit_boundary",
+    ).run()
+
+    assert len(layout.placed_pieces) == 9
+    assert layout.coverage_ratio > 0.96
+    assert layout.total_cuts == 0
+    assert layout.total_waste_area == 0
+
+
+def test_complete_fit_uses_generic_concave_target_geometry():
+    target = _as_valid(
+        Polygon([(0, 0), (100, 0), (100, 35), (35, 35), (35, 100), (0, 100)])
+    )
+    pieces = [
+        InventoryPiece(
+            piece_id=f"rect-{i}",
+            polygon=_as_valid(Polygon([(0, 0), (28, 0), (28, 20), (0, 20)])),
+        )
+        for i in range(12)
+    ]
+
+    layout = GreedyPlacementEngine(
+        inventory=pieces,
+        target_polygon=target,
+        bounds=EnvironmentBounds(width=120, height=120),
+        rotation_candidates=[0, 45, 90, 135],
+        placement_mode="fit_boundary",
+    ).run()
+
+    assert len(layout.placed_pieces) > 1
+    assert layout.coverage_ratio > 0.70
+    assert layout.total_cuts == 0
+    assert layout.total_waste_area == 0
+    for i, first in enumerate(layout.placed_pieces):
+        assert target.covers(first.transformed_polygon)
+        for second in layout.placed_pieces[i + 1:]:
+            assert first.transformed_polygon.intersection(second.transformed_polygon).area <= 1e-6

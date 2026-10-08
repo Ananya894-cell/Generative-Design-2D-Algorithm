@@ -1,46 +1,112 @@
 {
   "piece_id": "scrap_wms_batch_5_scrap_15_polygon_1",
-  "rotation_degrees": 45,
-  "position_dx": -540.397,
-  "position_dy": 159.79,
-  "covered_area_world": 8266.407,
-  "covered_area_cm2": 9.1849,
-  "waste_area_world": 7519.195,
-  "waste_area_cm2": 8.3547,
-  "num_cuts": 1,
-  "total_cut_length_world": 226.915,
-  "total_cut_length_cm": 7.5638,
+  "rotation_degrees": 225,
+  "position_dx": -567.156,
+  "position_dy": 174.257,
+  "covered_area_world": 10477.009,
+  "covered_area_cm2": 11.6411,
+  "waste_area_world": 4465.531,
+  "waste_area_cm2": 4.9617,
+  "num_cuts": 3,
+  "total_cut_length_world": 399.419,
+  "total_cut_length_cm": 13.314,
   "cuts": [
     {
       "cut_index": 0,
-      "length_world": 226.9154,
-      "length_cm": 7.5638,
+      "length_world": 261.4539,
+      "length_cm": 8.7151,
+      "is_straight": false,
+      "num_vertices": 9,
+      "coordinates_world": [
+        [
+          254.839,
+          257.196
+        ],
+        [
+          262.834,
+          262.526
+        ],
+        [
+          313.347,
+          266.632
+        ],
+        [
+          320.329,
+          276.489
+        ],
+        [
+          309.651,
+          297.023
+        ],
+        [
+          260.78,
+          302.772
+        ],
+        [
+          244.764,
+          343.429
+        ],
+        [
+          301.027,
+          330.287
+        ],
+        [
+          305.852,
+          344.764
+        ]
+      ]
+    },
+    {
+      "cut_index": 1,
+      "length_world": 10.7769,
+      "length_cm": 0.3592,
+      "is_straight": false,
+      "num_vertices": 3,
+      "coordinates_world": [
+        [
+          324.984,
+          327.646
+        ],
+        [
+          330.595,
+          320.431
+        ],
+        [
+          331.623,
+          321.706
+        ]
+      ]
+    },
+    {
+      "cut_index": 2,
+      "length_world": 127.188,
+      "length_cm": 4.2396,
       "is_straight": false,
       "num_vertices": 6,
       "coordinates_world": [
         [
-          300.909,
-          344.571
+          347.9,
+          307.142
         ],
         [
-          315.213,
-          296.756
+          346.201,
+          292.916
         ],
         [
-          363.535,
-          294.966
+          375.77,
+          276.078
         ],
         [
-          361.298,
-          258.725
+          385.626,
+          246.509
         ],
         [
-          375.615,
-          243.512
+          366.735,
+          233.778
         ],
         [
-          309.275,
-          216.976
+          356.713,
+          211.001
         ]
       ]
     }

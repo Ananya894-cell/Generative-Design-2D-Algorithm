@@ -1,106 +1,71 @@
 """
-phase3_layout.py — Phase 3: Greedy Placement & Puzzle-Fit Engine
+phase3_layout.py -- Phase 3: Greedy Placement & Puzzle-Fit Engine
 
-Purpose
--------
-Phase 3 receives:
-    • one target polygon produced by Phase 1/2
-    • the detected inventory/scrap polygons
-and packs the scrap into the target.
-
-The public API is intentionally kept compatible with the existing pipeline:
+Public API (unchanged):
     GreedyPlacementEngine(...)
-    engine.run()
+    engine.run()  -> Layout
 
-The important geometry guarantees are:
+Three placement modes
+---------------------
+cut_large      (UNCHANGED legacy greedy search)
+    Large scraps are trimmed to the residual silhouette.
 
-    1. Every committed kept piece is inside the target.
-    2. A newly committed piece must not have positive-area overlap with the
-       already occupied target area.
-    3. The in-target portion of a landed scrap must also not overlap the
-       in-target portion of another landed scrap. This prevents a large
-       source scrap from physically sitting on top of another piece.
-    4. The full scrap footprint is retained separately in
-       PlacedPiece.transformed_polygon so Phase 4 and the cut visualisation
-       can still measure the material that was actually landed.
-    4. In cut mode (no_cut=False), the scrap is trimmed to the remaining
-       target. This is the mode that produces the Tangram-like result:
-       arbitrary scrap pieces are converted into exact puzzle pieces.
-    5. In no-cut mode (no_cut=True), the original whole-piece behaviour is
-       preserved: a scrap is accepted only when it already fits in the
-       remaining target.
+cut_near_fit   (REWRITTEN)
+    Real scraps are trimmed to the residual silhouette, but only when most of
+    the scrap already lies inside it.  Guarantees:
+      * the retained (kept) pieces never overlap each other,
+      * the FULL raw scraps never overlap each other either (strict mode,
+        NEAR_FIT_STRICT_SOURCE_DISJOINT = True),
+      * every scrap stays inside the environment bounds.
+    The search is exhaustive over translations (raster FFT), so it keeps
+    adding scraps until none can be added -- it no longer stops after 1-3.
 
-Important limitation
---------------------
-No algorithm can guarantee a 100% no-gap tiling for *arbitrary* fixed scrap
-areas if the total available material is insufficient. In cut mode, however,
-the engine can trim arbitrary scrap shapes to the target and therefore can
-normally reach the target boundary exactly whenever enough total material is
-available.
+fit_boundary   (REWRITTEN)   "Completely fit to boundary"
+    Whole scraps only, no cutting, no cut-off/waste.  Every original scrap
+    must remain completely inside the target and cannot overlap another scrap.
+    Scraps may touch at their edges.  The search keeps
+    adding multiple real database scraps so the combined layout resembles
+    the target instead of stopping after one or two dominant scraps.
 
-Performance
------------
-The expensive part of polygon placement is kept small:
-    • each (piece, rotation) is rotated once;
-    • candidate translations are generated from meaningful geometric anchors
-      rather than only a tiny centroid grid;
-    • cheap Shapely intersections are used during exploration;
-    • the winning candidate is recomputed once with robust geometry helpers.
+ROOT CAUSES FIXED vs. the previous file
+---------------------------------------
+1. `_sample_perimeter_points` was called but never defined.  The call sat in a
+   try/except, so the near-fit and completely-fit target anchors silently
+   failed and only a handful of anchors were ever tried.
+2. Whole-piece and near-fit relied on ~24 hand-picked anchors, 8 rotations and
+   no local nudging.  A scrap only fits a pocket at very specific positions, so
+   the search missed them and the engine stopped ("No primary placement").
+3. `if cand.is_full_fit: break` fired on the first valid anchor in whole-piece
+   mode (every candidate counts as a full fit), ending the anchor search early.
+4. Near-fit rejected scraps that fit completely (retained >= 99.5%); exact
+   fits are now accepted.
+5. Near-fit did not enforce non-overlap of the full raw scraps.
 
-CHANGES vs. previous version
------------------------------
-* TUNING (waste): MIN_PLACEMENT_EFFICIENCY raised 0.50 -> 0.65. Coverage
-  (100%) and overlap (0, by construction) were already confirmed correct
-  from the run log — the one remaining gap between "100% coverage, no
-  overlap" and "looks like a tight tangram fit" was waste (62-77% in the
-  logged run), meaning pieces were being accepted even when a large share of
-  their landed footprint had to be trimmed away. Raising the efficiency
-  floor means only genuinely well-matched pieces are accepted in the normal
-  pass. The logged run used only 8-15 of ~15 available pieces to reach 100%
-  coverage, so there is spare inventory margin; coverage should still reach
-  100% at this tighter threshold on the same inventory, but this is a real
-  trade-off (not free) — if a specific target/scale combination doesn't have
-  enough well-matched pieces, coverage could fall short and the gap-filling
-  pass (which relaxes this floor near completion) will have to do more work.
-* NESTING FIX: candidate ranking is now perimeter-aware. Shared boundary with
-  the silhouette/residual boundary is rewarded and perimeter growth is penalised,
-  so large centrally-clipped pieces no longer dominate merely by area coverage.
-* NESTING FIX: translation candidates now include piece-vertex-to-boundary
-  alignment, not only centroid alignment. This encourages edge-to-edge puzzle
-  assembly while retaining the existing greedy placement API.
-* PERF FIX: `_find_best_placement` stops anchor search early after a full-area
-  fit. Environment bounds and residual boundaries are also cached per search
-  iteration, avoiding repeated Shapely polygon construction/intersection setup.
-  These changes do not alter candidate scoring or placement semantics.
-  out of the anchor loop as soon as a full fit is found for that piece and
-  rotation, before moving on to the next rotation/piece. This does not
-  change which placement wins; a full fit is by definition not beatable by
-  a worse-scoring placement at a different anchor for the same piece/angle.
-* CUT-VISUAL FIX: `_select_cut_geometry_visual_source` previously rejected a
-  candidate source unless it satisfied an exact Shapely `covers()` predicate
-  against the kept piece and the target. On real rotated/translated geometry
-  this predicate almost never holds exactly (floating point noise), so the
-  "near fitting" and "completely fit to boundary" modes were silently
-  returning no source for nearly every piece, leaving Panel 1 empty. The
-  containment checks are now tolerance-based (a small allowed leftover area
-  instead of an exact boolean), and a guaranteed synthetic fallback
-  (`_synthetic_visual_source`) is used whenever no real inventory scrap
-  satisfies the search, so Panel 1 always shows a light-red "before cutting"
-  source and its red trim line for these two modes. This is purely a Panel
-  1/2 visual source; the committed kept geometry (Panel 3, DXF export,
-  scoring) is completely untouched.
+Requires: numpy, opencv-python (cv2), shapely (scipy is used if available).
 """
 
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
-from types import SimpleNamespace
-from typing import List, Optional, Tuple
+from typing import List, Optional, Set, Tuple
 
-from shapely.geometry import LineString, Polygon
-from shapely.ops import unary_union
+import cv2
+import numpy as np
+from shapely.geometry import Point, Polygon
 from shapely.prepared import prep
+
+try:  # scipy's FFT is faster; numpy's is a drop-in fallback.
+    import scipy.fft as _fft
+
+    def _fast_len(n: int) -> int:
+        return int(_fft.next_fast_len(int(n), real=True))
+except Exception:  # pragma: no cover
+    _fft = np.fft
+
+    def _fast_len(n: int) -> int:
+        return int(n)
 
 from geometry_utils import (
     EPSILON,
@@ -116,7 +81,7 @@ from geometry_utils import (
     _as_valid,
     _collect_polygons,
 )
-from models import CutLine, EnvironmentBounds, InventoryPiece, Layout, PlacedPiece
+from models import EnvironmentBounds, InventoryPiece, Layout, PlacedPiece
 
 logger = logging.getLogger(__name__)
 
@@ -128,57 +93,103 @@ logger = logging.getLogger(__name__)
 MIN_COVERAGE_RATIO = 0.0001
 MIN_COVERAGE_ABS = 1.0
 
-# Reject placements that keep only a tiny sliver of the landed scrap during
-# the normal pass. Near completion the rule is relaxed because the last
-# residual corner may legitimately require a small piece.
+# Large-pieces mode only.
 MIN_PLACEMENT_EFFICIENCY = 0.65
-
-# Preserved whole-piece/no-cut behaviour.
-WHOLE_PIECE_MIN_CONTAINMENT = 0.985
-
-# ScrapWMS-only nesting safeguards.
-# JSON inventory behaviour is intentionally unchanged. These limits are
-# activated only when every inventory piece has material="scrap_wms".
 SCRAP_WMS_MAX_TOTAL_COVERAGE = 0.98
 SCRAP_WMS_MAX_FIRST_PIECE_COVERAGE_RATIO = 0.55
 SCRAP_WMS_MAX_DOMINANT_PIECE_COVERAGE_RATIO = 0.65
 SCRAP_WMS_MIN_PIECE_GAP = 5.0
-
-# Positive-area physical overlap inside the target is a hard constraint.
-# Shared edges/touching are allowed.
-PLACEMENT_OVERLAP_TOLERANCE = 1.0e-6
-
-# Candidate rotation angles.
-DEFAULT_ROTATIONS = [0, 45, 90, 135, 180, 225, 270, 315]
-
-# More anchors improve the fit for concave objects without turning the search
-# into an expensive continuous optimiser.
-_MAX_ANCHOR_POINTS = 4
-# A few points from the scrap boundary are used as attachment anchors.
-# This makes the search behave more like geometric nesting while remaining fast.
-_MAX_PIECE_ANCHOR_POINTS = 2
-# Cap the target anchors after prioritising zones and real silhouette vertices.
-# Without this cap the search repeatedly evaluates equivalent centre/bounding-box
-# translations, which is the main cause of multi-minute application runs.
-_MAX_TARGET_ANCHORS = 10
-
-# Perimeter-aware nesting weights.  Coverage is still important, but boundary
-# contact and perimeter growth now strongly influence which candidate wins.
 PERIMETER_CONTACT_WEIGHT = 0.30
 PERIMETER_COMPACTNESS_WEIGHT = 0.16
-
-# Search offsets are deliberately bounded.  The coarse set catches large
-# translations; the fine set catches the final boundary alignment.
-_COARSE_OFFSETS = (-1.0, 0.0, 1.0)
-
+DEFAULT_ROTATIONS = [0, 45, 90, 135, 180, 225, 270, 315]
+_MAX_ANCHOR_POINTS = 4
+_MAX_PIECE_ANCHOR_POINTS = 2
+_MAX_TARGET_ANCHORS = 12
 _ZONE_MATCH_LOOKAHEAD = 4
 
-# ---------------------------------------------------------------------------
-# Cut-geometry visual modes
-# ---------------------------------------------------------------------------
-# These modes change ONLY the source-scrap/cut-line view used by the UI.
-# The committed kept geometry, scoring, scale sweep, and Phase 4 result remain
-# unchanged.
+# Positive-area overlap is a hard constraint; touching edges are allowed.
+PLACEMENT_OVERLAP_TOLERANCE = 1.0e-6
+
+# ---- Raster / FFT placement engines (near-fit and completely-fit) ---------
+ENGINE_ANGLES = tuple(range(0, 360, 15))     # 24 rotations
+WHOLE_GRID_CELLS = 160                        # raster cells on the longest side
+NEAR_GRID_CELLS = 200
+CONTACT_TOL = 0.2                             # boundary-contact tolerance (units)
+_SHIFT = 4                                    # cv2 sub-pixel bits
+SNAP_MAX_PX = 2.5
+POOL_VERIFY = 10                              # candidates verified with exact geometry
+POOL_KEEP = 5                                 # stop after this many exact successes
+_DIRS = [
+    (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0),
+    (0.7071, 0.7071), (-0.7071, 0.7071), (0.7071, -0.7071), (-0.7071, -0.7071),
+]
+
+# Completely-fit scoring
+WHOLE_W_AREA, WHOLE_W_CONTACT, WHOLE_W_COMPACT = 0.50, 0.35, 0.15
+WHOLE_AREA_TOL = 1e-7
+WHOLE_SEEDS_PER_PIECE = 2         # alternative positions/angles tried per first scrap
+WHOLE_BEAM_WIDTH = 4             # alternative first scraps that are fully completed
+WHOLE_CONTACT_REACH_PX = 4.0     # how close to a wall counts as "touching"
+WHOLE_MAX_VERIFY = 72
+WHOLE_CONTINUE_VERIFY = 36
+
+# Complete Fit only: prefer several well-distributed scraps instead of one dominant scrap.
+WHOLE_FIRST_PIECE_MAX_SHARE = 0.48
+WHOLE_TARGET_PIECE_SHARE = 0.18
+WHOLE_TARGET_PIECE_WIDTH = 0.14
+WHOLE_MULTI_CANDIDATES = 8
+WHOLE_POSITION_SEPARATION_PX = 10.0
+WHOLE_BEAM_EXPAND = 10
+
+# Completely-fit WITH cutting (default).  A scrap may be cut, but nothing is
+# thrown away: the kept piece lies fully inside the target and the cut-off part
+# goes back into the pool as a new smaller scrap that is reused elsewhere.
+# Set to False to get the older "whole scraps only, never cut" behaviour.
+COMPLETE_FIT_ALLOW_CUTS = False
+CUTFIT_TIERS = (0.90, 0.75, 0.55, 0.40, 0.25, 0.12, 0.05)
+CUTFIT_TIER_SLACK = 0.03
+# Neatness controls: no tiny fragments / hair-thin slivers.
+CUTFIT_MIN_PIECE_SHARE = 0.04      # a kept piece must be >= 4% of the TARGET area
+CUTFIT_MIN_HALF_WIDTH = 0.03       # ...and contain a disc of radius 3% of the target size
+# A small kerf/clearance is reserved between completed cut pieces.  It scales
+# with the target rather than using a large fixed gap, so the layout stays
+# compact while pieces are visually and physically separate.
+CUTFIT_PIECE_GAP_RATIO = 0.004
+CUTFIT_MAX_PIECES = 10            # hard cap on kept pieces
+CUTFIT_MAX_STOCK = 30
+CUTFIT_W_FIT, CUTFIT_W_CONTACT, CUTFIT_W_COMPACT, CUTFIT_W_AREA = 0.30, 0.22, 0.08, 0.40
+CUTFIT_AREA_SAT = 0.30             # piece counts as 'big' once it fills 30% of the free area
+CUTFIT_GRID_CELLS = 120
+CUTFIT_VERIFY = 6                  # exact-verified candidates compared per step
+CUTFIT_VERIFY_MAX = 60             # max candidates tried before giving up
+CUTFIT_STEP_DEG = 45               # rotations tried (plus the engine's own list)
+
+
+def _cutfit_piece_gap(engine) -> float:
+    """Required clearance between final complete-fit cut pieces."""
+    try:
+        minx, miny, maxx, maxy = engine.target_polygon.bounds
+        return max(0.10, CUTFIT_PIECE_GAP_RATIO * max(maxx - minx, maxy - miny))
+    except Exception:
+        return 0.10
+
+# Near-fit
+# Retention tiers: share of the real scrap that must lie inside the residual.
+# The engine always uses the strictest tier that has any valid candidate.
+# Tier 0 includes exact fits (retained = 100%).
+NEAR_FIT_TIERS = (0.90, 0.75, 0.55, 0.40, 0.25)
+NEAR_FIT_TIER_SLACK = 0.03
+NEAR_FIT_MIN_KEPT_SHARE = 0.01                # a scrap must fill >=1% of the residual
+# Public compatibility names retained for existing callers and tests.
+NEAR_FIT_MAX_OUTSIDE_RATIO = 0.10
+FULL_FIT_MAX_OUTSIDE_RATIO = 0.01
+# True  -> full raw scraps never overlap each other (what you asked for).
+# False -> raw scraps may overlap each other OUTSIDE the target (large-mode-like).
+NEAR_FIT_STRICT_SOURCE_DISJOINT = True
+NEAR_FIT_MAX_TOTAL_COVERAGE = 0.999
+NEAR_W_FIT, NEAR_W_CONTACT, NEAR_W_COMPACT, NEAR_W_AREA = 0.38, 0.28, 0.10, 0.24
+
+# Placement-mode names
 PLACEMENT_MODE_CUT_LARGE = "cut_large"
 PLACEMENT_MODE_CUT_NEAR_FIT = "cut_near_fit"
 PLACEMENT_MODE_FIT_BOUNDARY = "fit_boundary"
@@ -187,37 +198,17 @@ PLACEMENT_MODE_ALIASES = {
     "large": PLACEMENT_MODE_CUT_LARGE,
     "large_pieces": PLACEMENT_MODE_CUT_LARGE,
     "cut to geometry large pieces": PLACEMENT_MODE_CUT_LARGE,
+    "cut to geometry — large pieces": PLACEMENT_MODE_CUT_LARGE,
     "cut_near_fit": PLACEMENT_MODE_CUT_NEAR_FIT,
     "near_fit": PLACEMENT_MODE_CUT_NEAR_FIT,
     "near fitting": PLACEMENT_MODE_CUT_NEAR_FIT,
     "cut to geometry near fitting": PLACEMENT_MODE_CUT_NEAR_FIT,
+    "cut to geometry — near fitting": PLACEMENT_MODE_CUT_NEAR_FIT,
     "fit_boundary": PLACEMENT_MODE_FIT_BOUNDARY,
     "fit": PLACEMENT_MODE_FIT_BOUNDARY,
     "whole_piece": PLACEMENT_MODE_FIT_BOUNDARY,
     "completely fit to boundary": PLACEMENT_MODE_FIT_BOUNDARY,
 }
-# A1/A2 for the cut-geometry view: area of the source scrap that lies inside
-# the target divided by the full source scrap area. Near-fitting scraps must be
-# mostly inside but not a complete fit.
-CUT_VISUAL_NEAR_MIN_A1_A2 = 0.80
-CUT_VISUAL_NEAR_MAX_A1_A2 = 0.995
-
-# Tolerance used instead of an exact Shapely `covers()` predicate when
-# checking "source contains kept" / "target contains source" for the
-# cut-geometry visual source search. Real rotated/translated polygons rarely
-# satisfy an exact boolean covers() due to floating point noise, so a small
-# allowed leftover area (as a fraction of the relevant polygon's own area)
-# is used instead. This only affects which scrap is drawn as the "before
-# cutting" source in Panel 1/2 — never the committed kept geometry.
-CUT_VISUAL_CONTAINMENT_TOLERANCE_RATIO = 0.01
-
-# "Near fitting" is allowed to have a modest fraction of the source scrap's
-# own area sit outside the target boundary (it only needs to be CLOSE to the
-# final shape, not fully contained by it). This is what visually separates it
-# from "completely fit to boundary" (0 outside, via the tolerance above) and
-# from "large pieces" (typically much larger overhang, unconstrained here).
-NEAR_FIT_MAX_OUTSIDE_RATIO = 0.30
-
 
 
 # ---------------------------------------------------------------------------
@@ -231,12 +222,10 @@ class _Candidate:
     dx: float
     dy: float
 
-    # Full landed scrap footprint.  It is NOT the target-clipped kept area.
+    # Full landed scrap footprint (NOT clipped to the target).
     transformed: Polygon
-
-    # Portion actually kept in the target / current residual gap.
+    # Portion actually kept in the target / current residual.
     intersection: Polygon
-
     # Material discarded by target clipping.
     waste: Polygon
 
@@ -244,15 +233,9 @@ class _Candidate:
     zone_y: float
 
     cut_lines: List = field(default_factory=list)
-
-    # Fraction of the kept piece boundary that lies on the current residual
-    # boundary (outer silhouette boundary or an existing-piece boundary).
-    # Higher values produce tighter puzzle/nesting contacts.
     boundary_contact_ratio: float = 0.0
-
-    # Normalised perimeter growth caused by inserting the piece.  Smaller is
-    # better; 0 means the placement removes as much shared boundary as it adds.
     perimeter_delta_ratio: float = 1.0
+    placement_mode: str = PLACEMENT_MODE_CUT_LARGE
 
     @property
     def coverage(self) -> float:
@@ -294,47 +277,848 @@ class _Candidate:
         return self.fit_ratio >= 0.995 and self.cut_count == 0
 
     def placement_score(self, remaining_area: float) -> float:
-        """Score a candidate using coverage, fit and perimeter-aware nesting.
-
-        The important change is that area coverage is no longer enough to win.
-        A candidate that follows the current silhouette/puzzle boundary and
-        shares more perimeter with the existing arrangement is preferred.
-        This discourages the large, visually awkward central placements seen in
-        the earlier layouts.
-        """
+        """Large-pieces scoring (historical behaviour, unchanged)."""
         norm_coverage = min(1.0, self.coverage / max(remaining_area, EPSILON))
         fit_ratio = min(1.0, self.fit_ratio)
         trim_ratio = min(1.0, self.trim_ratio)
         contact = max(0.0, min(1.0, self.boundary_contact_ratio))
-        perimeter_compactness = 1.0 - max(0.0, min(1.0, self.perimeter_delta_ratio))
-
-        if self.cut_count:
-            cut_penalty = min(1.0, self.cut_count / 8.0)
-        else:
-            cut_penalty = 0.0
+        compact = 1.0 - max(0.0, min(1.0, self.perimeter_delta_ratio))
+        cut_penalty = min(1.0, self.cut_count / 8.0) if self.cut_count else 0.0
 
         full_fit_bonus = 0.18 if self.is_full_fit else 0.0
-
         if self.is_full_fit:
             return (
                 0.42 * norm_coverage
                 + 0.26 * fit_ratio
                 + PERIMETER_CONTACT_WEIGHT * contact
-                + PERIMETER_COMPACTNESS_WEIGHT * perimeter_compactness
+                + PERIMETER_COMPACTNESS_WEIGHT * compact
                 + full_fit_bonus
                 - 0.06 * trim_ratio
                 - 0.03 * cut_penalty
             )
-
         return (
             0.44 * norm_coverage
             + 0.24 * fit_ratio
             + PERIMETER_CONTACT_WEIGHT * contact
-            + PERIMETER_COMPACTNESS_WEIGHT * perimeter_compactness
+            + PERIMETER_COMPACTNESS_WEIGHT * compact
             + 0.08 * full_fit_bonus
             - 0.10 * trim_ratio
             - 0.05 * cut_penalty
         )
+
+
+# ---------------------------------------------------------------------------
+# Raster helpers shared by the near-fit and completely-fit engines
+# ---------------------------------------------------------------------------
+
+def _raster(polys, ox, oy, px, shape):
+    """Rasterise polygons (holes honoured) into a uint8 mask; pixel=(x-ox)/px."""
+    img = np.zeros(shape, np.uint8)
+    scale = (1 << _SHIFT) / px
+    for geom in polys:
+        for poly in _collect_polygons(geom):
+            ext = np.round((np.asarray(poly.exterior.coords) - (ox, oy)) * scale).astype(np.int32)
+            cv2.fillPoly(img, [ext], 1, shift=_SHIFT)
+            for ring in poly.interiors:
+                hole = np.round((np.asarray(ring.coords) - (ox, oy)) * scale).astype(np.int32)
+                cv2.fillPoly(img, [hole], 0, shift=_SHIFT)
+    return img
+
+
+def _fft_of(mask, S):
+    return _fft.rfft2(mask.astype(np.float64), s=S)
+
+
+def _corr(F_big, FP_conj, S, vh, vw):
+    """Cross-correlation of the big mask with a piece mask, valid region only."""
+    return _fft.irfft2(F_big * FP_conj, s=S)[:vh, :vw]
+
+
+def _make_fits(remaining, rem_bounds):
+    """Exact 'whole polygon lies inside remaining' predicate (float tolerant)."""
+    prepared = prep(remaining)
+    rx0, ry0, rx1, ry1 = rem_bounds
+    tol = 1e-6
+
+    def fits(poly) -> bool:
+        if poly is None or poly.is_empty:
+            return False
+        b = poly.bounds
+        if b[0] < rx0 - tol or b[1] < ry0 - tol or b[2] > rx1 + tol or b[3] > ry1 + tol:
+            return False
+        try:
+            if prepared.covers(poly):
+                return True
+            return poly.difference(remaining).area <= WHOLE_AREA_TOL
+        except Exception:
+            return False
+
+    return fits
+
+
+def _settle(rotated, dx, dy, px, fits):
+    """Make a raster position exact, then slide the scrap into contact."""
+    if not fits(translate_polygon(rotated, dx, dy)):
+        found = None
+        for mag in (0.5, 1.0, 1.5):
+            for ox, oy in _DIRS:
+                ndx, ndy = dx + ox * mag * px, dy + oy * mag * px
+                if fits(translate_polygon(rotated, ndx, ndy)):
+                    found = (ndx, ndy)
+                    break
+            if found:
+                break
+        if not found:
+            return None
+        dx, dy = found
+
+    for _ in range(2):
+        for ox, oy in _DIRS:
+            lo, hi = 0.0, SNAP_MAX_PX * px
+            if fits(translate_polygon(rotated, dx + ox * hi, dy + oy * hi)):
+                lo = hi
+            else:
+                for _i in range(7):
+                    mid = 0.5 * (lo + hi)
+                    if fits(translate_polygon(rotated, dx + ox * mid, dy + oy * mid)):
+                        lo = mid
+                    else:
+                        hi = mid
+            dx += ox * lo
+            dy += oy * lo
+
+    placed = translate_polygon(rotated, dx, dy)
+    return (placed, dx, dy) if fits(placed) else None
+
+
+def _engine_angles(engine) -> List[float]:
+    return sorted(
+        set(float(a) for a in ENGINE_ANGLES)
+        | set(float(a) % 360.0 for a in engine.rotations)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Completely-fit engine (whole scraps, no cutting)
+# ---------------------------------------------------------------------------
+
+def _whole_find_best(engine, available, remaining, dead_ids: Set[str],
+                     top_k: int = 1, max_verify: int = None,
+                     seeds_per_piece: int = 1) -> List[_Candidate]:
+    """Find feasible *whole* database scraps for Complete Fit.
+
+    Important: this routine never clips a scrap.  The complete polygon must
+    fit inside the current target residual and may touch, but not overlap,
+    already-landed scraps. Several spatial alternatives are
+    deliberately retained so the outer beam search can build a silhouette
+    instead of committing greedily to the first large scrap.
+    """
+    polys = _collect_polygons(remaining)
+    if not polys:
+        return []
+
+    rem_area = polygon_area_safe(remaining)
+    minx, miny, maxx, maxy = remaining.bounds
+    span = max(maxx - minx, maxy - miny)
+    if span <= 0 or rem_area <= 0:
+        return []
+
+    px = max(span / WHOLE_GRID_CELLS, 0.25)
+    W = int(math.ceil((maxx - minx) / px)) + 2
+    H = int(math.ceil((maxy - miny) / px)) + 2
+    S = (_fast_len(H), _fast_len(W))
+
+    inside = _raster(polys, minx, miny, px, (H, W))
+    outside = (1 - inside).astype(np.uint8)
+    k3 = np.ones((3, 3), np.uint8)
+    F_tight = _fft_of(outside, S)
+
+    dist = cv2.distanceTransform(inside, cv2.DIST_L2, 3)
+    F_G = _fft_of(
+        np.clip(1.0 - dist / WHOLE_CONTACT_REACH_PX, 0.0, 1.0),
+        S,
+    )
+
+    target_area = max(polygon_area_safe(engine.target_polygon), EPSILON)
+    committed_landed = engine._committed_landed_union
+    gap = 0.0
+    forbidden = None
+    if committed_landed is not None and not committed_landed.is_empty:
+        try:
+            forbidden = committed_landed.buffer(gap)
+        except Exception:
+            forbidden = committed_landed
+
+    pool = []
+    angles = _engine_angles(engine)
+
+    for piece in available:
+        if piece.piece_id in dead_ids:
+            continue
+        if piece.area > rem_area + WHOLE_AREA_TOL:
+            continue
+
+        any_fit = False
+        for angle in angles:
+            rotated = engine._get_rotated(piece, angle)
+            if rotated is None or rotated.is_empty:
+                continue
+
+            pminx, pminy, pmaxx, pmaxy = rotated.bounds
+            if ((pmaxx - pminx) > (maxx - minx) + 1e-6 or
+                    (pmaxy - pminy) > (maxy - miny) + 1e-6):
+                continue
+
+            pw = int(math.ceil((pmaxx - pminx) / px)) + 2
+            ph = int(math.ceil((pmaxy - pminy) / px)) + 2
+            if pw > W or ph > H:
+                continue
+
+            vh, vw = H - ph + 1, W - pw + 1
+            mask = _raster([rotated], pminx, pminy, px, (ph, pw))
+            if not mask.any():
+                continue
+
+            edge = mask - cv2.erode(mask, k3)
+            FP = np.conj(_fft_of(mask, S))
+            feas = _corr(F_tight, FP, S, vh, vw) < 0.5
+            if not feas.any():
+                continue
+            any_fit = True
+
+            FE = np.conj(_fft_of(edge, S))
+            n_edge = max(1.0, float(edge.sum()))
+            contact = np.where(
+                feas,
+                _corr(F_G, FE, S, vh, vw) / n_edge,
+                -1.0,
+            )
+
+            # Keep many positions around the target boundary and interior.
+            nms = max(3, int(round(WHOLE_POSITION_SEPARATION_PX / max(px, 0.25))))
+            for _k in range(WHOLE_MULTI_CANDIDATES):
+                iy, ix = np.unravel_index(int(np.argmax(contact)), contact.shape)
+                val = float(contact[iy, ix])
+                if val < 0:
+                    break
+                ratio = max(0.0, min(1.0, val))
+                dx = minx + ix * px - pminx
+                dy = miny + iy * px - pminy
+
+                # Candidate score is deliberately area-first.  Global
+                # silhouette quality is decided by the beam search below.
+                share_target = min(1.0, piece.area / target_area)
+                prov = (
+                    0.62 * share_target
+                    + 0.23 * ratio
+                    + 0.15 * (1.0 - ratio)
+                )
+                pool.append((prov, piece, angle, rotated, dx, dy))
+                contact[
+                    max(0, iy - nms):iy + nms + 1,
+                    max(0, ix - nms):ix + nms + 1,
+                ] = -1.0
+
+        if not any_fit:
+            dead_ids.add(piece.piece_id)
+
+    if not pool:
+        return []
+
+    # Never let one piece monopolise the candidate pool.  We need different
+    # scraps as well as different positions for the beam search.
+    per_piece = {}
+    for item in sorted(pool, key=lambda t: t[0], reverse=True):
+        lst = per_piece.setdefault(item[1].piece_id, [])
+        if len(lst) < 4:
+            lst.append(item)
+
+    pool = sorted(
+        (it for lst in per_piece.values() for it in lst),
+        key=lambda t: t[0],
+        reverse=True,
+    )[:(max_verify or WHOLE_MAX_VERIFY)]
+
+    fits = _make_fits(remaining, remaining.bounds)
+    boundary_buf = remaining.boundary.buffer(CONTACT_TOL)
+    best_by_piece = {}
+
+    # Raster scoring can rank a central placement above every edge position.
+    # Add exact component-boundary anchors so complementary scraps can tile
+    # open areas without relying on a pixel-grid alignment.
+    anchor_pool = []
+    anchored_angles = set()
+    components = _collect_polygons(remaining)
+    for _, piece, angle, rotated, _, _ in pool:
+        angle_key = (piece.piece_id, angle)
+        if angle_key in anchored_angles:
+            continue
+        anchored_angles.add(angle_key)
+        pminx, pminy, pmaxx, pmaxy = rotated.bounds
+        pc = rotated.centroid
+        for component in components:
+            cminx, cminy, cmaxx, cmaxy = component.bounds
+            rp = component.representative_point()
+            x_axes = {cminx, cmaxx, rp.x}
+            y_axes = {cminy, cmaxy, rp.y}
+            rings = [component.exterior, *component.interiors]
+            for ring in rings:
+                for x, y in ring.coords:
+                    x_axes.add(x)
+                    y_axes.add(y)
+            clearance = gap
+            base_x_axes = tuple(x_axes)
+            base_y_axes = tuple(y_axes)
+            x_axes.update(
+                value for x in base_x_axes for value in (x - clearance, x + clearance)
+            )
+            y_axes.update(
+                value for y in base_y_axes for value in (y - clearance, y + clearance)
+            )
+
+            def sample_axis(values):
+                ordered = sorted(values)
+                if len(ordered) <= 18:
+                    return ordered
+                indices = np.linspace(0, len(ordered) - 1, 18, dtype=int)
+                return [ordered[int(index)] for index in indices]
+
+            x_axes = sample_axis(x_axes)
+            y_axes = sample_axis(y_axes)
+            positions = {
+                (x - pminx, y - pminy)
+                for x in x_axes
+                for y in y_axes
+            }
+            positions.update({
+                (cminx - pminx, cminy - pminy),
+                (cmaxx - pmaxx, cminy - pminy),
+                (cminx - pminx, cmaxy - pmaxy),
+                (cmaxx - pmaxx, cmaxy - pmaxy),
+                (rp.x - pc.x, rp.y - pc.y),
+            })
+            anchor_pool.extend(
+                (piece, angle, rotated, dx, dy) for dx, dy in positions
+            )
+
+    candidates_to_verify = [
+        (item, True) for item in pool
+    ] + [
+        ((0.0, piece, angle, rotated, dx, dy), False)
+        for piece, angle, rotated, dx, dy in anchor_pool
+    ]
+    for (_, piece, angle, rotated, dx, dy), settle_position in candidates_to_verify:
+        if settle_position:
+            settled = _settle(rotated, dx, dy, px, fits)
+            if settled is None:
+                continue
+            placed, fdx, fdy = settled
+        else:
+            placed = translate_polygon(rotated, dx, dy)
+            if not fits(placed):
+                continue
+            fdx, fdy = dx, dy
+
+        if forbidden is not None:
+            try:
+                if placed.intersection(forbidden).area > PLACEMENT_OVERLAP_TOLERANCE:
+                    continue
+            except Exception:
+                continue
+        if engine._source_overlaps_committed(placed) > PLACEMENT_OVERLAP_TOLERANCE:
+            continue
+
+        contact_r, perim_d = engine._boundary_metrics_tol(placed, boundary_buf)
+        area = polygon_area_safe(placed)
+        share_target = area / target_area
+        score = (
+            0.62 * min(1.0, share_target)
+            + 0.23 * contact_r
+            + 0.15 * (1.0 - perim_d)
+        )
+
+        # Avoid choosing a single huge scrap as the universal first move, but
+        # do not reject it: the global search may still need it for coverage.
+        if engine._committed_kept_union is None and share_target > WHOLE_FIRST_PIECE_MAX_SHARE:
+            score -= 0.12 * min(
+                1.0,
+                (share_target - WHOLE_FIRST_PIECE_MAX_SHARE) /
+                max(1.0 - WHOLE_FIRST_PIECE_MAX_SHARE, EPSILON),
+            )
+
+        best_by_piece.setdefault(piece.piece_id, []).append(
+            (
+                score,
+                _Candidate(
+                    piece=piece,
+                    angle=angle,
+                    dx=fdx,
+                    dy=fdy,
+                    transformed=placed,
+                    intersection=placed,
+                    waste=Polygon(),
+                    zone_x=0.0,
+                    zone_y=0.0,
+                    cut_lines=[],
+                    boundary_contact_ratio=contact_r,
+                    perimeter_delta_ratio=perim_d,
+                    placement_mode=engine.placement_mode,
+                ),
+            )
+        )
+
+    ranked = []
+    for lst in best_by_piece.values():
+        lst.sort(key=lambda t: t[0], reverse=True)
+        unique = []
+        for item in lst:
+            candidate = item[1]
+            if any(
+                candidate.transformed.equals_exact(existing[1].transformed, 1e-4)
+                for existing in unique
+            ):
+                continue
+            unique.append(item)
+            if len(unique) >= max(1, seeds_per_piece):
+                break
+        ranked.extend(unique)
+    ranked.sort(key=lambda t: t[0], reverse=True)
+    return [c for _, c in ranked[:max(1, top_k)]]
+
+
+# ---------------------------------------------------------------------------
+# Completely-fit engine WITH cutting and offcut recycling
+# ---------------------------------------------------------------------------
+
+class _Stock:
+    """A piece of material in the pool: an original scrap or a cut-off part."""
+    __slots__ = ("piece_id", "polygon", "area", "parent", "generation")
+
+    def __init__(self, piece_id, polygon, parent, generation=0):
+        self.piece_id = piece_id
+        self.polygon = polygon
+        self.area = polygon.area
+        self.parent = parent
+        self.generation = generation
+
+
+def _clean_part(poly):
+    """Remove hair-thin spikes/necks so cut-off parts stay numerically robust."""
+    try:
+        c = poly.buffer(-0.05, join_style="mitre").buffer(0.05, join_style="mitre")
+        c = _largest_valid_polygon(c)
+        if c is not None and not c.is_empty and c.is_valid and c.area > EPSILON:
+            return c
+    except Exception:
+        pass
+    return _largest_valid_polygon(poly)
+
+
+def _cut_angles(engine) -> List[float]:
+    return sorted(
+        set(float(a) for a in range(0, 360, CUTFIT_STEP_DEG))
+        | set(float(a) % 360.0 for a in engine.rotations)
+    )
+
+
+def _cut_find_best(engine, stock, remaining, dead_ids: Set[str]):
+    """Best (candidate, posed_full_polygon, stock_item) or None.
+
+    The stock item is posed over the residual; the part inside the residual is
+    the kept piece (always fully inside the target, never overlapping another
+    kept piece).  No constraint on the part that hangs outside: it is simply
+    the cut-off that returns to the pool.
+    """
+    polys = _collect_polygons(remaining)
+    if not polys:
+        return None
+    rem_area = polygon_area_safe(remaining)
+    if rem_area <= 0:
+        return None
+    rminx, rminy, rmaxx, rmaxy = remaining.bounds
+
+    max_dim = 0.0
+    for p in stock:
+        if p.piece_id in dead_ids:
+            continue
+        b = p.polygon.bounds
+        max_dim = max(max_dim, math.hypot(b[2] - b[0], b[3] - b[1]))
+    if max_dim <= 0:
+        return None
+    margin = 0.5 * max_dim
+    dminx, dminy = rminx - margin, rminy - margin
+    dmaxx, dmaxy = rmaxx + margin, rmaxy + margin
+
+    px = max(max(dmaxx - dminx, dmaxy - dminy) / CUTFIT_GRID_CELLS, 0.25)
+    W = int(math.ceil((dmaxx - dminx) / px)) + 2
+    H = int(math.ceil((dmaxy - dminy) / px)) + 2
+    S = (_fast_len(H), _fast_len(W))
+
+    k3 = np.ones((3, 3), np.uint8)
+    k5 = np.ones((5, 5), np.uint8)
+    inside = _raster(polys, dminx, dminy, px, (H, W))
+    band = cv2.dilate(inside, k5) - cv2.erode(inside, k5)
+    F_in = _fft_of(inside, S)
+    F_band = _fft_of(band, S)
+
+    angles = _cut_angles(engine)
+    low = CUTFIT_TIERS[-1]
+    min_kept_area = max(MIN_COVERAGE_ABS,
+                        min(CUTFIT_MIN_PIECE_SHARE * engine._target_area, 0.5 * rem_area))
+    tb = engine.target_polygon.bounds
+    min_half_w = CUTFIT_MIN_HALF_WIDTH * max(tb[2] - tb[0], tb[3] - tb[1])
+    pool = []
+    for item in stock:
+        if item.piece_id in dead_ids:
+            continue
+        found_any = False
+        for angle in angles:
+            rotated = engine._get_rotated(item, angle)
+            if rotated is None or rotated.is_empty:
+                continue
+            pminx, pminy, pmaxx, pmaxy = rotated.bounds
+            pw = int(math.ceil((pmaxx - pminx) / px)) + 2
+            ph = int(math.ceil((pmaxy - pminy) / px)) + 2
+            if pw > W or ph > H:
+                continue
+            vh, vw = H - ph + 1, W - pw + 1
+
+            mask = _raster([rotated], pminx, pminy, px, (ph, pw))
+            n_px = float(mask.sum())
+            if n_px <= 0:
+                continue
+            FP = np.conj(_fft_of(mask, S))
+            retained = _corr(F_in, FP, S, vh, vw)
+            fit = retained / n_px
+            kept_share = retained * px * px / rem_area
+            ok = (retained * px * px) >= min_kept_area
+            if not (ok & (fit >= low)).any():
+                continue
+
+            edge = mask - cv2.erode(mask, k3)
+            FE = np.conj(_fft_of(edge, S))
+            contact = np.clip(_corr(F_band, FE, S, vh, vw) / max(1.0, float(edge.sum())), 0.0, 1.0)
+            prov = (CUTFIT_W_FIT * fit
+                    + (CUTFIT_W_CONTACT + CUTFIT_W_COMPACT) * contact
+                    + CUTFIT_W_AREA * np.clip(kept_share / CUTFIT_AREA_SAT, 0.0, 1.0))
+            for ti, min_ret in enumerate(CUTFIT_TIERS):
+                m = ok & (fit >= min_ret)
+                if m.any():
+                    sc = np.where(m, prov, -np.inf)
+                    iy, ix = np.unravel_index(int(np.argmax(sc)), sc.shape)
+                    pool.append((ti, float(sc[iy, ix]), item, angle, rotated,
+                                 dminx + ix * px - pminx, dminy + iy * px - pminy))
+                    found_any = True
+                    break
+        if not found_any:
+            dead_ids.add(item.piece_id)   # feasibility only shrinks over time
+
+    if not pool:
+        return None
+
+    pool.sort(key=lambda t: (t[0], -t[1]))   # strictest tier first, best score first
+
+    prepared = prep(remaining)
+    boundary_buf = remaining.boundary.buffer(CONTACT_TOL)
+    piece_gap = _cutfit_piece_gap(engine)
+
+    def evaluate(rotated, dx, dy):
+        placed = translate_polygon(rotated, dx, dy)
+        try:
+            if not placed.is_valid:
+                placed = placed.buffer(0)
+            kept_geom = placed if prepared.covers(placed) else placed.intersection(remaining)
+        except Exception:
+            return None
+        kept = _largest_valid_polygon(kept_geom)
+        if kept is None or kept.is_empty:
+            return None
+        # `remaining` is already the target minus earlier pieces, but make
+        # the no-overlap rule explicit here as an exact-geometry safeguard.
+        # Raster rounding and invalid-polygon repairs must never let a cut
+        # piece share positive area with a committed complete-fit piece.
+        committed = engine._committed_kept_union
+        if committed is not None and not committed.is_empty:
+            try:
+                if kept.intersection(committed).area > PLACEMENT_OVERLAP_TOLERANCE:
+                    return None
+            except Exception:
+                return None
+        placed_area = placed.area
+        if placed_area <= EPSILON:
+            return None
+        kept_area = kept.area
+        if kept_area < min_kept_area:
+            return None
+        try:
+            if min_half_w > 0 and kept.buffer(-min_half_w).is_empty:
+                return None          # hair-thin sliver
+        except Exception:
+            pass
+        share = kept_area / rem_area
+        fit = kept_area / placed_area
+        contact_r, perim_d = engine._boundary_metrics_tol(kept, boundary_buf)
+        score = (CUTFIT_W_FIT * fit + CUTFIT_W_CONTACT * contact_r
+                 + CUTFIT_W_COMPACT * (1.0 - perim_d)
+                 + CUTFIT_W_AREA * min(1.0, share / CUTFIT_AREA_SAT))
+        return score, placed, kept, fit, contact_r, perim_d
+
+    def climb(rotated, dx, dy):
+        cur = evaluate(rotated, dx, dy)
+        if cur is None:
+            hit = False
+            for mag in (0.5, 1.0, 1.5):
+                for ox, oy in _DIRS:
+                    c = evaluate(rotated, dx + ox * mag * px, dy + oy * mag * px)
+                    if c is not None:
+                        cur, dx, dy, hit = c, dx + ox * mag * px, dy + oy * mag * px, True
+                        break
+                if hit:
+                    break
+            if cur is None:
+                return None
+        for step in (2.0 * px, 1.0 * px, 0.5 * px, 0.25 * px, 0.1 * px):
+            for _ in range(6):
+                move = None
+                for ox, oy in _DIRS:
+                    c = evaluate(rotated, dx + ox * step, dy + oy * step)
+                    if c is not None and c[0] > cur[0] + 1e-9 and (move is None or c[0] > move[0][0]):
+                        move = (c, ox * step, oy * step)
+                if move is None:
+                    break
+                cur, mx, my = move
+                dx += mx
+                dy += my
+        return cur, dx, dy
+
+    # Verify with exact geometry.  The raster stage is only a fast pre-filter, so
+    # if the best candidates fail the exact check we keep going down the list
+    # (and into looser tiers) instead of giving up.
+    best, best_score = None, float("-inf")
+    found_tier, n_ok = None, 0
+    for ti, prov, item, angle, rotated, dx, dy in pool[:CUTFIT_VERIFY_MAX]:
+        if found_tier is not None and ti > found_tier:
+            break
+        res = climb(rotated, dx, dy)
+        if res is None:
+            continue
+        (score, placed, kept, fit, contact_r, perim_d), fdx, fdy = res
+        if fit < CUTFIT_TIERS[ti] - CUTFIT_TIER_SLACK:
+            continue
+        found_tier = ti if found_tier is None else found_tier
+        n_ok += 1
+        if score > best_score:
+            best_score = score
+            cand = _Candidate(
+                piece=item, angle=angle, dx=fdx, dy=fdy,
+                transformed=kept, intersection=kept, waste=Polygon(),
+                zone_x=0.0, zone_y=0.0, cut_lines=extract_cut_lines(placed, kept),
+                boundary_contact_ratio=contact_r, perimeter_delta_ratio=perim_d,
+                placement_mode=engine.placement_mode,
+            )
+            best = (cand, placed, item)
+        if n_ok >= CUTFIT_VERIFY:
+            break
+    return best
+
+
+# ---------------------------------------------------------------------------
+# Near-fit engine (trimmed scraps, no overlap)
+# ---------------------------------------------------------------------------
+
+def _near_find_best(engine, available, remaining, dead_ids: Set[str]) -> Optional[_Candidate]:
+    polys = _collect_polygons(remaining)
+    if not polys:
+        return None
+    rem_area = polygon_area_safe(remaining)
+    if rem_area <= 0:
+        return None
+    rminx, rminy, rmaxx, rmaxy = remaining.bounds
+
+    # A scrap may overhang the silhouette (it gets trimmed), so the search
+    # domain is the residual bbox grown by half the largest scrap, clipped to
+    # the environment.
+    max_dim = 0.0
+    for p in available:
+        if p.piece_id in dead_ids:
+            continue
+        b = p.polygon.bounds
+        max_dim = max(max_dim, math.hypot(b[2] - b[0], b[3] - b[1]))
+    if max_dim <= 0:
+        return None
+    margin = 0.5 * max_dim
+    dminx = max(engine._env_minx, rminx - margin)
+    dminy = max(engine._env_miny, rminy - margin)
+    dmaxx = min(engine._env_maxx, rmaxx + margin)
+    dmaxy = min(engine._env_maxy, rmaxy + margin)
+    if dmaxx - dminx <= 0 or dmaxy - dminy <= 0:
+        return None
+
+    px = max(max(dmaxx - dminx, dmaxy - dminy) / NEAR_GRID_CELLS, 0.25)
+    W = int(math.ceil((dmaxx - dminx) / px)) + 2
+    H = int(math.ceil((dmaxy - dminy) / px)) + 2
+    S = (_fast_len(H), _fast_len(W))
+
+    k3 = np.ones((3, 3), np.uint8)
+    k5 = np.ones((5, 5), np.uint8)
+    inside = _raster(polys, dminx, dminy, px, (H, W))
+    band = cv2.dilate(inside, k5) - cv2.erode(inside, k5)
+    F_in = _fft_of(inside, S)
+    F_band = _fft_of(band, S)
+
+    forb_variants = []
+    landed = engine._committed_landed_union if NEAR_FIT_STRICT_SOURCE_DISJOINT else None
+    if landed is not None and not landed.is_empty:
+        forb = _raster(_collect_polygons(landed), dminx, dminy, px, (H, W))
+        forb_variants = [_fft_of(cv2.dilate(forb, k3), S), _fft_of(forb, S)]
+
+    pool = []
+    for piece in available:
+        if piece.piece_id in dead_ids:
+            continue
+        any_cand = False
+        for angle in _engine_angles(engine):
+            rotated = engine._get_rotated(piece, angle)
+            if rotated is None or rotated.is_empty:
+                continue
+            pminx, pminy, pmaxx, pmaxy = rotated.bounds
+            pw = int(math.ceil((pmaxx - pminx) / px)) + 2
+            ph = int(math.ceil((pmaxy - pminy) / px)) + 2
+            if pw > W or ph > H:
+                continue
+            vh, vw = H - ph + 1, W - pw + 1
+
+            mask = _raster([rotated], pminx, pminy, px, (ph, pw))
+            n_px = float(mask.sum())
+            if n_px <= 0:
+                continue
+            edge = mask - cv2.erode(mask, k3)
+            FP = np.conj(_fft_of(mask, S))
+            FE = np.conj(_fft_of(edge, S))
+
+            retained = _corr(F_in, FP, S, vh, vw)
+            fit = retained / n_px
+            kept_share = retained * px * px / rem_area
+            contact = np.clip(_corr(F_band, FE, S, vh, vw) / max(1.0, float(edge.sum())), 0.0, 1.0)
+            prov = (NEAR_W_FIT * fit
+                    + (NEAR_W_CONTACT + NEAR_W_COMPACT) * contact
+                    + NEAR_W_AREA * np.clip(kept_share / 0.25, 0.0, 1.0))
+            base_ok = kept_share >= NEAR_FIT_MIN_KEPT_SHARE
+
+            variants = forb_variants if forb_variants else [None]
+            found = False
+            for F_f in variants:
+                ok = base_ok if F_f is None else (base_ok & (_corr(F_f, FP, S, vh, vw) < 0.5))
+                for ti, min_ret in enumerate(NEAR_FIT_TIERS):
+                    m = ok & (fit >= min_ret)
+                    if m.any():
+                        sc = np.where(m, prov, -np.inf)
+                        iy, ix = np.unravel_index(int(np.argmax(sc)), sc.shape)
+                        pool.append((
+                            ti, float(sc[iy, ix]), piece, angle, rotated,
+                            dminx + ix * px - pminx, dminy + iy * px - pminy,
+                        ))
+                        found = True
+                        break
+                if found:
+                    break
+            any_cand = any_cand or found
+
+        if not any_cand:
+            dead_ids.add(piece.piece_id)  # feasibility only shrinks over time
+
+    if not pool:
+        return None
+
+    best_tier = min(t[0] for t in pool)
+    pool = sorted((t for t in pool if t[0] == best_tier), key=lambda t: t[1], reverse=True)
+
+    prepared = prep(remaining)
+    boundary_buf = remaining.boundary.buffer(CONTACT_TOL)
+    ex0, ey0, ex1, ey1 = engine._env_minx, engine._env_miny, engine._env_maxx, engine._env_maxy
+    tol = 1e-6
+
+    def evaluate(rotated, dx, dy):
+        placed = translate_polygon(rotated, dx, dy)
+        b = placed.bounds
+        if b[0] < ex0 - tol or b[1] < ey0 - tol or b[2] > ex1 + tol or b[3] > ey1 + tol:
+            return None
+        if NEAR_FIT_STRICT_SOURCE_DISJOINT:
+            if engine._source_overlaps_committed(placed) > PLACEMENT_OVERLAP_TOLERANCE:
+                return None
+        try:
+            kept_geom = placed if prepared.covers(placed) else placed.intersection(remaining)
+        except Exception:
+            return None
+        kept = _largest_valid_polygon(kept_geom)
+        if kept is None or kept.is_empty:
+            return None
+        placed_area = placed.area
+        if placed_area <= EPSILON:
+            return None
+        kept_area = kept.area
+        share = kept_area / rem_area
+        if share < NEAR_FIT_MIN_KEPT_SHARE:
+            return None
+        fit = kept_area / placed_area
+        contact_r, perim_d = engine._boundary_metrics_tol(kept, boundary_buf)
+        score = (NEAR_W_FIT * fit + NEAR_W_CONTACT * contact_r
+                 + NEAR_W_COMPACT * (1.0 - perim_d)
+                 + NEAR_W_AREA * min(1.0, share / 0.25))
+        return score, placed, kept, fit, contact_r, perim_d
+
+    def climb(rotated, dx, dy):
+        cur = evaluate(rotated, dx, dy)
+        if cur is None:
+            hit = False
+            for mag in (0.5, 1.0, 1.5):
+                for ox, oy in _DIRS:
+                    c = evaluate(rotated, dx + ox * mag * px, dy + oy * mag * px)
+                    if c is not None:
+                        cur, dx, dy, hit = c, dx + ox * mag * px, dy + oy * mag * px, True
+                        break
+                if hit:
+                    break
+            if cur is None:
+                return None
+        for step in (2.0 * px, 1.0 * px, 0.5 * px, 0.25 * px, 0.1 * px):
+            for _ in range(6):
+                move = None
+                for ox, oy in _DIRS:
+                    c = evaluate(rotated, dx + ox * step, dy + oy * step)
+                    if c is not None and c[0] > cur[0] + 1e-9 and (move is None or c[0] > move[0][0]):
+                        move = (c, ox * step, oy * step)
+                if move is None:
+                    break
+                cur, mx, my = move
+                dx += mx
+                dy += my
+        return cur, dx, dy
+
+    min_fit = NEAR_FIT_TIERS[best_tier] - NEAR_FIT_TIER_SLACK
+    best, best_score, successes = None, float("-inf"), 0
+    for ti, prov, piece, angle, rotated, dx, dy in pool[:POOL_VERIFY]:
+        res = climb(rotated, dx, dy)
+        if res is None:
+            continue
+        (score, placed, kept, fit, contact_r, perim_d), fdx, fdy = res
+        if fit < min_fit:
+            continue
+        if score > best_score:
+            waste_geom = safe_difference(placed, kept)
+            waste_poly = _largest_valid_polygon(waste_geom) or Polygon()
+            best_score = score
+            best = _Candidate(
+                piece=piece, angle=angle, dx=fdx, dy=fdy,
+                transformed=placed, intersection=kept, waste=waste_poly,
+                zone_x=0.0, zone_y=0.0, cut_lines=extract_cut_lines(placed, kept),
+                boundary_contact_ratio=contact_r, perimeter_delta_ratio=perim_d,
+                placement_mode=engine.placement_mode,
+            )
+        successes += 1
+        if successes >= POOL_KEEP:
+            break
+    return best
 
 
 # ---------------------------------------------------------------------------
@@ -345,16 +1129,7 @@ class GreedyPlacementEngine:
     """
     Greedy scrap-to-target placement engine.
 
-    Parameters are intentionally compatible with the previous implementation.
-
-    no_cut=False
-        Tangram-like mode.  Scrap is allowed to be trimmed to the current
-        target residual.  This is the mode to use when arbitrary inventory
-        pieces must become exact pieces of the requested object.
-
-    no_cut=True
-        Original whole-piece mode.  A piece must already fit almost completely
-        inside the remaining target.  No intentional trimming is performed.
+    no_cut=True forces the completely-fit (whole scrap) mode.
     """
 
     def __init__(
@@ -377,54 +1152,38 @@ class GreedyPlacementEngine:
         self.min_remaining_area = max(0.0, float(min_remaining_area))
         self.allow_reuse = allow_piece_reuse
         self.no_cut = no_cut
+
         normalized_mode = str(placement_mode).strip().lower()
-        normalized_mode = PLACEMENT_MODE_ALIASES.get(
-            normalized_mode,
-            normalized_mode,
-        )
+        normalized_mode = PLACEMENT_MODE_ALIASES.get(normalized_mode, normalized_mode)
         if normalized_mode not in {
             PLACEMENT_MODE_CUT_LARGE,
             PLACEMENT_MODE_CUT_NEAR_FIT,
             PLACEMENT_MODE_FIT_BOUNDARY,
         }:
             normalized_mode = PLACEMENT_MODE_CUT_LARGE
-        # Preserve the legacy explicit no_cut API exactly.  The UI's
-        # "Completely fit to boundary" mode is a CUT-GEOMETRY mode for the
-        # source-scrap visual, so it must not turn the whole pipeline into the
-        # old no-cut placement algorithm.
         self.placement_mode = (
-            PLACEMENT_MODE_FIT_BOUNDARY
-            if self.no_cut
-            else normalized_mode
+            PLACEMENT_MODE_FIT_BOUNDARY if self.no_cut else normalized_mode
         )
-        # DIAGNOSTIC: confirms whether the UI's selected mode actually reaches
-        # this engine. If this line never appears in your terminal log, the
-        # running process is executing a stale/cached copy of this file —
-        # fully stop (Ctrl+C, confirm the prompt returns) and restart
-        # `streamlit run app.py` from scratch, then try again.
+        self._whole_piece_mode = self.placement_mode == PLACEMENT_MODE_FIT_BOUNDARY
+        # Completely-fit that may cut scraps and recycles the cut-off parts.
+        self._cut_recycle_mode = (
+            self._whole_piece_mode and not self.no_cut and COMPLETE_FIT_ALLOW_CUTS
+        )
+
         logger.info(
             "[CUT-VISUAL DIAGNOSTIC] GreedyPlacementEngine placement_mode=%s "
             "(requested=%r, no_cut=%s)",
-            self.placement_mode,
-            placement_mode,
-            self.no_cut,
+            self.placement_mode, placement_mode, self.no_cut,
         )
 
-        # ScrapWMS-specific rules are opt-in through the existing material tag.
-        # Mixed/JSON inventories keep the original Phase 3 behaviour unchanged.
         self._is_scrap_wms_inventory = bool(self.inventory) and all(
             str(getattr(p, "material", "")).strip().lower() == "scrap_wms"
             for p in self.inventory
         )
         self._committed_kept_union = None
-        self._visual_existing_pieces_for_score = []
-
-        self._offset_cache = {}
+        self._committed_landed_union = None
         self._rotated_cache = {}
 
-        # Performance cache: EnvironmentBounds.polygon constructs a fresh
-        # Shapely polygon every time the property is accessed. Phase 3 calls
-        # that path inside the innermost candidate loop, so cache it once.
         self._bounds_polygon = bounds.polygon
         self._env_minx = 0.0
         self._env_miny = 0.0
@@ -437,40 +1196,23 @@ class GreedyPlacementEngine:
     # ------------------------------------------------------------------
 
     def _get_rotated(self, piece: InventoryPiece, angle: float):
-        """Rotate each inventory polygon/angle only once per Phase-3 run.
-
-        Degenerate inventory entries that do not represent a positive-area
-        polygon are ignored rather than entering the placement search.
-        """
         key = (piece.piece_id, float(angle))
         if key in self._rotated_cache:
             return self._rotated_cache[key]
-
         try:
             base = _as_valid(piece.polygon)
-            if base is None or base.is_empty:
+            if base is None or base.is_empty or polygon_area_safe(base) <= EPSILON:
                 self._rotated_cache[key] = None
                 return None
-            if polygon_area_safe(base) <= EPSILON:
-                self._rotated_cache[key] = None
-                return None
-
             cached = rotate_polygon(base, angle)
-            if cached is None or cached.is_empty:
-                cached = None
-            elif polygon_area_safe(cached) <= EPSILON:
+            if cached is None or cached.is_empty or polygon_area_safe(cached) <= EPSILON:
                 cached = None
             else:
                 cached = _as_valid(cached)
-
             self._rotated_cache[key] = cached
             return cached
         except Exception:
-            logger.debug(
-                "Unable to rotate/validate piece %s at %.1f°",
-                piece.piece_id,
-                angle,
-            )
+            logger.debug("Unable to rotate/validate piece %s at %.1f", piece.piece_id, angle)
             self._rotated_cache[key] = None
             return None
 
@@ -479,12 +1221,463 @@ class GreedyPlacementEngine:
     # ------------------------------------------------------------------
 
     def run(self) -> Layout:
-        """Execute the placement engine and return the final layout."""
         layout = Layout(
             target_polygon=self.target_polygon,
             remaining_target=_as_valid(self.target_polygon),
+            placement_mode=self.placement_mode,
         )
 
+        if self._whole_piece_mode:
+            layout = (self._run_cut_fit(layout) if self._cut_recycle_mode
+                      else self._run_whole_fit(layout))
+        elif self.placement_mode == PLACEMENT_MODE_CUT_NEAR_FIT:
+            layout = self._run_raster_engine(layout, _near_find_best, "NEAR-FIT")
+        else:
+            layout = self._run_large(layout)
+
+        # Hard overlap cleanup + final residual.
+        layout = self._enforce_no_overlap(layout)
+        layout.remaining_target = self._subtract_covered(
+            self.target_polygon, self._union_layout_kept(layout)
+        )
+
+        logger.info(
+            "Phase 3 complete: pieces=%d coverage=%.3f%% remaining=%.2f",
+            len(layout.placed_pieces),
+            layout.coverage_ratio * 100.0,
+            polygon_area_safe(layout.remaining_target),
+        )
+
+        self._prepare_cut_geometry_visuals(layout)
+        return layout
+
+    # ------------------------------------------------------------------
+    # Completely-fit driver: beam over the first scrap, greedy afterwards
+    # ------------------------------------------------------------------
+
+    def _whole_greedy(self, seed: _Candidate, dead: Set[str]):
+        """Compatibility wrapper: build a Complete-Fit branch.
+
+        The actual Complete Fit search is performed by `_run_whole_fit` using
+        beam search.  This wrapper remains for callers/debugging that expect
+        the old method name.
+        """
+        if seed is None:
+            return [], 0.0
+        available = [
+            p for p in self.inventory
+            if self.allow_reuse or p.piece_id != seed.piece.piece_id
+        ]
+        cands = [seed]
+        kept_all = _as_valid(seed.intersection)
+        remaining = self._subtract_covered(self.target_polygon, kept_all)
+        landed = _as_valid(seed.transformed)
+        local_dead = set(dead)
+
+        for _ in range(max(0, len(available))):
+            if not available or polygon_area_safe(remaining) <= self.min_remaining_area:
+                break
+            self._committed_landed_union = landed
+            self._committed_kept_union = kept_all
+            options = _whole_find_best(
+                self, available, remaining, local_dead,
+                top_k=WHOLE_BEAM_EXPAND,
+                max_verify=WHOLE_CONTINUE_VERIFY,
+                seeds_per_piece=1,
+            )
+            if not options:
+                break
+            # For this compatibility path, choose the option that gives the
+            # largest immediate area gain without overlapping earlier scraps.
+            c = max(options, key=lambda x: x.coverage)
+            cands.append(c)
+            kept_all = self._add_to_union(kept_all, c.intersection)
+            landed = self._add_to_union(landed, c.transformed)
+            remaining = self._subtract_covered(self.target_polygon, kept_all)
+            if not self.allow_reuse:
+                available = [p for p in available if p.piece_id != c.piece.piece_id]
+        return cands, polygon_area_safe(kept_all)
+
+    def _run_whole_fit(self, layout: Layout) -> Layout:
+        """Global Complete-Fit search over whole database scraps.
+
+        This is intentionally *not* a one-piece greedy placer.  A beam of
+        partial layouts is expanded several steps, so the chosen result is the
+        combination of real scraps that gives the best target coverage while
+        keeping the scraps non-overlapping and fully inside the silhouette.
+        """
+        self._committed_kept_union = None
+        self._committed_landed_union = None
+
+        target_area = max(polygon_area_safe(self.target_polygon), EPSILON)
+        base_dead: Set[str] = set()
+
+        # Start with spatially diverse first placements.
+        firsts = _whole_find_best(
+            self,
+            list(self.inventory),
+            self.target_polygon,
+            base_dead,
+            top_k=max(WHOLE_BEAM_WIDTH, 10),
+            seeds_per_piece=2,
+            max_verify=WHOLE_MAX_VERIFY,
+        )
+        if not firsts:
+            logger.info("[WHOLE-FIT] no whole database scrap fits inside the silhouette.")
+            return layout
+
+        # state = {cands, available, kept, landed, remaining, dead, score}
+        beam = []
+        for seed in firsts:
+            kept = _as_valid(seed.intersection)
+            landed = _as_valid(seed.transformed)
+            remaining = self._subtract_covered(self.target_polygon, kept)
+            avail = [p for p in self.inventory if self.allow_reuse or p.piece_id != seed.piece.piece_id]
+            cov = polygon_area_safe(kept) / target_area
+            boundary_buf = self.target_polygon.boundary.buffer(CONTACT_TOL)
+            br, pd = self._boundary_metrics_tol(kept, boundary_buf)
+            score = 0.72 * cov + 0.18 * br + 0.10 * (1.0 - pd)
+            beam.append({
+                "cands": [seed], "available": avail, "kept": kept,
+                "landed": landed, "remaining": remaining,
+                "dead": set(base_dead), "score": score,
+            })
+
+        def state_key(st):
+            placements = tuple(sorted(
+                (
+                    c.piece.piece_id,
+                    round(c.dx, 2),
+                    round(c.dy, 2),
+                    round(c.angle, 1),
+                )
+                for c in st["cands"]
+            ))
+            rem_area = round(polygon_area_safe(st["remaining"]), 2)
+            # Keep different arrangements of the same inventory instead of
+            # collapsing them solely because their covered areas are equal.
+            return placements, rem_area
+
+        best_state = max(beam, key=lambda st: (st["score"], len(st["cands"])))
+
+        for _ in range(1, len(self.inventory)):
+            expanded = []
+            seen = set()
+            for st in beam:
+                if not st["available"]:
+                    expanded.append(st)
+                    continue
+                if polygon_area_safe(st["remaining"]) <= self.min_remaining_area:
+                    expanded.append(st)
+                    continue
+
+                self._committed_landed_union = st["landed"]
+                self._committed_kept_union = st["kept"]
+                local_dead = set(st["dead"])
+                options = _whole_find_best(
+                    self,
+                    st["available"],
+                    st["remaining"],
+                    local_dead,
+                    top_k=WHOLE_BEAM_EXPAND,
+                    max_verify=WHOLE_CONTINUE_VERIFY,
+                    seeds_per_piece=4,
+                )
+
+                if not options:
+                    st2 = dict(st)
+                    st2["dead"] = local_dead
+                    expanded.append(st2)
+                    continue
+
+                for c in options:
+                    new_kept = self._add_to_union(st["kept"], c.intersection)
+                    new_landed = self._add_to_union(st["landed"], c.transformed)
+                    new_remaining = self._subtract_covered(self.target_polygon, new_kept)
+                    new_area = polygon_area_safe(new_kept)
+                    old_area = polygon_area_safe(st["kept"])
+                    added = max(0.0, new_area - old_area)
+                    if added <= WHOLE_AREA_TOL:
+                        continue
+
+                    new_available = [
+                        p for p in st["available"]
+                        if self.allow_reuse or p.piece_id != c.piece.piece_id
+                    ]
+                    cov = new_area / target_area
+                    boundary_buf = self.target_polygon.boundary.buffer(CONTACT_TOL)
+                    br, pd = self._boundary_metrics_tol(new_kept, boundary_buf)
+
+                    # Penalise layouts that leave one enormous disconnected
+                    # pocket while rewarding broad coverage of the silhouette.
+                    rem_area = polygon_area_safe(new_remaining)
+                    try:
+                        comps = _collect_polygons(new_remaining)
+                        largest = max((polygon_area_safe(g) for g in comps), default=0.0)
+                        pocket_fill = 1.0 - largest / max(rem_area, EPSILON)
+                    except Exception:
+                        pocket_fill = 0.0
+
+                    # A tiny piece-count bonus prevents an almost-equal
+                    # two-piece layout from beating a much more complete,
+                    # multi-scrap silhouette merely because of a tiny score tie.
+                    count_bonus = min(len(st["cands"]) + 1, 8) / 8.0
+                    score = (
+                        0.68 * cov
+                        + 0.12 * br
+                        + 0.08 * (1.0 - pd)
+                        + 0.08 * max(0.0, min(1.0, pocket_fill))
+                        + 0.04 * count_bonus
+                    )
+
+                    ns = {
+                        "cands": st["cands"] + [c],
+                        "available": new_available,
+                        "kept": new_kept,
+                        "landed": new_landed,
+                        "remaining": new_remaining,
+                        "dead": local_dead | {c.piece.piece_id},
+                        "score": score,
+                    }
+                    key = state_key(ns)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    expanded.append(ns)
+
+            if not expanded:
+                break
+
+            # Keep both high-coverage and multi-piece states.  The second key
+            # is important for the user's requirement that Complete Fit use
+            # several real scraps rather than stopping at 1–3 pieces.
+            expanded.sort(
+                key=lambda st: (
+                    st["score"],
+                    polygon_area_safe(st["kept"]) / target_area,
+                    len(st["cands"]),
+                ),
+                reverse=True,
+            )
+            beam = expanded[:max(WHOLE_BEAM_WIDTH, 8)]
+
+            # Best final state: coverage first, then silhouette boundary
+            # contact, then number of scraps.  Do not trade a lot of coverage
+            # for piece count.
+            candidate_best = max(
+                beam,
+                key=lambda st: (
+                    polygon_area_safe(st["kept"]) / target_area,
+                    st["score"],
+                    len(st["cands"]),
+                ),
+            )
+            if (
+                polygon_area_safe(candidate_best["kept"]) >
+                polygon_area_safe(best_state["kept"]) + WHOLE_AREA_TOL
+                or (
+                    abs(
+                        polygon_area_safe(candidate_best["kept"]) -
+                        polygon_area_safe(best_state["kept"])
+                    ) <= WHOLE_AREA_TOL
+                    and len(candidate_best["cands"]) > len(best_state["cands"])
+                )
+            ):
+                best_state = candidate_best
+
+        self._committed_kept_union = None
+        self._committed_landed_union = None
+
+        best_cands = best_state["cands"]
+        logger.info(
+            "[WHOLE-FIT] FINAL branch -> %d scraps, coverage=%.2f%%",
+            len(best_cands),
+            polygon_area_safe(best_state["kept"]) / target_area * 100.0,
+        )
+
+        covered_union = None
+        for c in best_cands:
+            pp = self._commit(c)
+            layout.placed_pieces.append(pp)
+            covered_union = self._add_to_union(
+                covered_union,
+                pp.intersection_with_target,
+            )
+            logger.info(
+                "[WHOLE-FIT] placed %s angle=%.0f area=%.1f contact=%.2f",
+                c.piece.piece_id,
+                c.angle,
+                c.coverage,
+                c.boundary_contact_ratio,
+            )
+
+        layout.remaining_target = self._subtract_covered(
+            self.target_polygon,
+            covered_union,
+        )
+        self._committed_landed_union = None
+        return layout
+
+    # ------------------------------------------------------------------
+    # Completely-fit with cutting: kept piece inside the target, cut-off recycled
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _derive_piece(parent, new_id, polygon):
+        """Copy of the database record for a cut-off part (falls back to parent)."""
+        try:
+            import copy
+            d = copy.copy(parent)
+            object.__setattr__(d, "piece_id", new_id)
+            object.__setattr__(d, "polygon", polygon)
+            try:
+                object.__setattr__(d, "area", polygon.area)
+            except Exception:
+                pass
+            return d
+        except Exception:
+            return parent
+
+    def _run_cut_fit(self, layout: Layout) -> Layout:
+        stock = []
+        for p in self.inventory:
+            poly = _as_valid(p.polygon)
+            if poly is not None and not poly.is_empty and polygon_area_safe(poly) > EPSILON:
+                stock.append(_Stock(p.piece_id, poly, p, 0))
+
+        dead: Set[str] = set()
+        covered_union = None
+        counter = 0
+        guard = 0
+        min_offcut = CUTFIT_MIN_PIECE_SHARE * self._target_area
+        piece_gap = _cutfit_piece_gap(self)
+
+        while (stock and self._has_coverage_left(layout) and guard < 600
+               and len(layout.placed_pieces) < CUTFIT_MAX_PIECES):
+            guard += 1
+            self._committed_kept_union = covered_union
+            res = _cut_find_best(self, stock, layout.remaining_target, dead)
+            if res is None:
+                logger.info("[CUT-FIT] no further piece can be placed (iteration %d).", guard)
+                break
+            cand, posed, item = res
+            if not posed.is_valid:
+                posed = posed.buffer(0)
+
+            # Safety net: the kept piece must lie inside the free area.
+            try:
+                if cand.intersection.difference(layout.remaining_target).area > 1e-6:
+                    k = _largest_valid_polygon(
+                        cand.intersection.intersection(layout.remaining_target))
+                    if k is None or k.is_empty or k.area < MIN_COVERAGE_ABS:
+                        dead.add(item.piece_id)
+                        continue
+                    cand.intersection = k
+                    cand.transformed = k
+                    cand.cut_lines = extract_cut_lines(posed, k)
+            except Exception:
+                dead.add(item.piece_id)
+                continue
+
+            # Final exact validation immediately before committing.  Reject a
+            # candidate rather than clipping it, so the layout can never show
+            # overlapping scrap pieces in complete-fit mode.
+            if covered_union is not None and not covered_union.is_empty:
+                try:
+                    if cand.intersection.intersection(covered_union).area > PLACEMENT_OVERLAP_TOLERANCE:
+                        dead.add(item.piece_id)
+                        continue
+                except Exception:
+                    dead.add(item.piece_id)
+                    continue
+
+            piece_obj = item.parent if item.generation == 0 else self._derive_piece(
+                item.parent, item.piece_id, item.polygon)
+            cand.piece = piece_obj
+            pp = self._commit(cand)
+            layout.placed_pieces.append(pp)
+            logger.info(
+                "[CUT-FIT] placed %s angle=%.0f retained=%.3f kept_area=%.1f cuts=%d",
+                item.piece_id, cand.angle, cand.fit_ratio, cand.coverage, len(cand.cut_lines))
+
+            # The cut-off part goes back into the pool (no waste).
+            if not self.allow_reuse:
+                stock = [x for x in stock if x.piece_id != item.piece_id]
+            try:
+                off = safe_difference(posed, cand.intersection)
+                for comp in _collect_polygons(off):
+                    if comp.area >= min_offcut:
+                        counter += 1
+                        part = _clean_part(comp)
+                        if part is None or part.is_empty:
+                            continue
+                        stock.append(_Stock(f"{item.piece_id}~{counter}", part,
+                                            item.parent, item.generation + 1))
+            except Exception:
+                pass
+            stock.sort(key=lambda x: x.area, reverse=True)
+            stock = stock[:CUTFIT_MAX_STOCK]
+
+            # Free area is tracked with exact shapely geometry (independent of any
+            # tolerance in the shared helpers) so kept pieces can never overlap.
+            kept_poly = pp.intersection_with_target
+            covered_union = kept_poly if covered_union is None else covered_union.union(kept_poly)
+            self._committed_kept_union = covered_union
+            free = self.target_polygon.difference(covered_union)
+            if not free.is_valid:
+                free = free.buffer(0)
+            layout.remaining_target = free if not free.is_empty else Polygon()
+        return layout
+
+    # ------------------------------------------------------------------
+    # Near-fit / completely-fit driver
+    # ------------------------------------------------------------------
+
+    def _run_raster_engine(self, layout: Layout, finder, tag: str) -> Layout:
+        available = list(self.inventory)
+        dead: Set[str] = set()
+        covered_union = None
+        guard = 0
+
+        while available and self._has_coverage_left(layout) and guard < 500:
+            guard += 1
+            remaining = layout.remaining_target
+            self._committed_kept_union = covered_union
+            self._committed_landed_union = self._union_layout_landed(layout)
+
+            cand = finder(self, available, remaining, dead)
+            if cand is None:
+                logger.info("[%s] no further scrap can be placed (iteration %d).", tag, guard)
+                break
+
+            pp = self._commit(cand)
+            layout.placed_pieces.append(pp)
+            logger.info(
+                "[%s] placed %s angle=%.0f retained=%.3f kept_area=%.1f contact=%.2f",
+                tag, cand.piece.piece_id, cand.angle, cand.fit_ratio,
+                cand.coverage, cand.boundary_contact_ratio,
+            )
+
+            covered_union = self._add_to_union(covered_union, pp.intersection_with_target)
+            self._committed_kept_union = covered_union
+            self._committed_landed_union = self._add_to_union(
+                self._committed_landed_union, pp.transformed_polygon
+            )
+            layout.remaining_target = self._subtract_covered(self.target_polygon, covered_union)
+
+            if not self.allow_reuse:
+                available = [p for p in available if p.piece_id != cand.piece.piece_id]
+
+        if dead:
+            logger.info("[%s] %d scraps cannot be placed anywhere any more: %s",
+                        tag, len(dead), sorted(dead))
+        return layout
+
+    # ------------------------------------------------------------------
+    # Large-pieces driver (legacy behaviour)
+    # ------------------------------------------------------------------
+
+    def _run_large(self, layout: Layout) -> Layout:
         available = list(self.inventory)
         covered_union = None
         iteration = 0
@@ -494,89 +1687,39 @@ class GreedyPlacementEngine:
             iteration += 1
             remaining = layout.remaining_target
             self._committed_kept_union = covered_union
-
-            logger.debug(
-                "Iter %d | remaining_area=%.2f | pieces_left=%d",
-                iteration,
-                polygon_area_safe(remaining),
-                len(available),
-            )
+            self._committed_landed_union = self._union_layout_landed(layout)
 
             zones = find_structural_zones(remaining, n_zones=self.n_zones)
-
-            # If the target is very fragmented, structural-zone extraction may
-            # return no useful zone.  The gap pass below will still work.
             if not zones:
                 logger.info(
                     "No structural zones found at iteration %d; "
-                    "switching to residual-gap pass.",
-                    iteration,
-                )
+                    "switching to residual-gap pass.", iteration)
                 break
 
             best = self._find_best_placement(available, remaining, zones)
             if best is None:
                 logger.info(
                     "No primary placement at iteration %d; "
-                    "switching to residual-gap pass.",
-                    iteration,
-                )
+                    "switching to residual-gap pass.", iteration)
                 break
 
             placed_piece = self._commit(best)
             layout.placed_pieces.append(placed_piece)
 
-            covered_union = self._add_to_union(
-                covered_union,
-                placed_piece.intersection_with_target,
-            )
+            covered_union = self._add_to_union(covered_union, placed_piece.intersection_with_target)
             self._committed_kept_union = covered_union
-            layout.remaining_target = self._subtract_covered(
-                self.target_polygon,
-                covered_union,
-            )
+            self._committed_landed_union = self._add_to_union(
+                self._committed_landed_union, placed_piece.transformed_polygon)
+            layout.remaining_target = self._subtract_covered(self.target_polygon, covered_union)
 
             if not self.allow_reuse:
-                available = [
-                    p for p in available
-                    if p.piece_id != best.piece.piece_id
-                ]
+                available = [p for p in available if p.piece_id != best.piece.piece_id]
 
         # PASS 2: fill disconnected residual regions.
-        # ScrapWMS intentionally leaves small clearance gaps between source scraps;
-        # its residual pass is therefore not allowed to close those gaps again.
-        if (
-            available
-            and self._has_coverage_left(layout)
-        ):
+        if available and self._has_coverage_left(layout):
             logger.info("Starting secondary residual gap-filling pass...")
             layout, available, covered_union = self._fill_residual_gaps(
-                layout,
-                available,
-                covered_union,
-            )
-
-        # PASS 3: hard overlap cleanup.
-        layout = self._enforce_no_overlap(layout)
-
-        # PASS 4: final residual update and diagnostics.
-        layout.remaining_target = self._subtract_covered(
-            self.target_polygon,
-            self._union_layout_kept(layout),
-        )
-
-        logger.info(
-            "Phase 3 complete: pieces=%d coverage=%.3f%% "
-            "remaining=%.2f",
-            len(layout.placed_pieces),
-            layout.coverage_ratio * 100.0,
-            polygon_area_safe(layout.remaining_target),
-        )
-
-        # Prepare ONLY the cut-geometry visual source/cut data.  This is
-        # deliberately done after all placement, overlap cleanup, and final
-        # residual calculations so the actual kept layout is untouched.
-        self._prepare_cut_geometry_visuals(layout)
+                layout, available, covered_union)
         return layout
 
     # ------------------------------------------------------------------
@@ -585,13 +1728,10 @@ class GreedyPlacementEngine:
 
     @staticmethod
     def _add_to_union(covered_union, new_piece):
-        """Add a kept piece to the running covered-area union."""
         if new_piece is None or new_piece.is_empty:
             return covered_union
-
         if covered_union is None or covered_union.is_empty:
             return _as_valid(new_piece)
-
         return safe_union([covered_union, new_piece])
 
     @staticmethod
@@ -606,52 +1746,63 @@ class GreedyPlacementEngine:
             return Polygon()
         return safe_union(polys)
 
+    @staticmethod
+    def _union_layout_landed(layout):
+        polys = [
+            pp.transformed_polygon for pp in layout.placed_pieces
+            if getattr(pp, "transformed_polygon", None) is not None
+            and not pp.transformed_polygon.is_empty
+        ]
+        if not polys:
+            return None
+        return safe_union(polys)
+
+    def _source_overlaps_committed(self, source) -> float:
+        if source is None or source.is_empty:
+            return float("inf")
+        if self._committed_landed_union is None or self._committed_landed_union.is_empty:
+            return 0.0
+        try:
+            sb = source.bounds
+            ub = self._committed_landed_union.bounds
+            if sb[2] <= ub[0] or sb[0] >= ub[2] or sb[3] <= ub[1] or sb[1] >= ub[3]:
+                return 0.0
+            return float(source.intersection(self._committed_landed_union).area)
+        except Exception:
+            return float("inf")
+
     def _has_coverage_left(self, layout: Layout) -> bool:
         rem = layout.remaining_target
-        if (
-            rem is None
-            or rem.is_empty
-            or polygon_area_safe(rem) <= self.min_remaining_area
-        ):
+        if rem is None or rem.is_empty or polygon_area_safe(rem) <= self.min_remaining_area:
             return False
 
-        # ScrapWMS deliberately keeps a small unfilled residual so that the
-        # result is a separated scrap layout rather than a closed silhouette.
         if self._is_scrap_wms_inventory and self._target_area > EPSILON:
-            coverage_ratio = 1.0 - (
-                polygon_area_safe(rem) / self._target_area
+            coverage_ratio = 1.0 - (polygon_area_safe(rem) / self._target_area)
+            max_coverage = (
+                NEAR_FIT_MAX_TOTAL_COVERAGE
+                if self.placement_mode == PLACEMENT_MODE_CUT_NEAR_FIT
+                else SCRAP_WMS_MAX_TOTAL_COVERAGE
             )
-            if coverage_ratio >= SCRAP_WMS_MAX_TOTAL_COVERAGE:
+            if coverage_ratio >= max_coverage:
                 return False
-
         return True
 
     @staticmethod
     def _subtract_covered(remaining, covered):
-        """Always recompute residual target from target minus union."""
         if remaining is None or remaining.is_empty:
             return Polygon()
-
         if covered is None or covered.is_empty:
             return _as_valid(remaining)
-
         result = safe_difference(remaining, covered)
         if result is None or result.is_empty:
             return Polygon()
-
         return _as_valid(result)
 
     # ------------------------------------------------------------------
-    # Candidate selection
+    # Large-pieces candidate selection (legacy)
     # ------------------------------------------------------------------
 
-    def _find_best_placement(
-        self,
-        available: List[InventoryPiece],
-        remaining,
-        zones: List[Tuple[float, float, float]],
-    ) -> Optional[_Candidate]:
-        """Find the best greedy placement without changing placement semantics."""
+    def _find_best_placement(self, available, remaining, zones) -> Optional[_Candidate]:
         remaining_area = polygon_area_safe(remaining)
         if remaining_area <= self.min_remaining_area:
             return None
@@ -661,28 +1812,13 @@ class GreedyPlacementEngine:
         best_fallback = None
         best_fallback_score = float("-inf")
 
-        # Generate target anchors once per iteration, not once per
-        # piece/rotation.
         anchors = self._build_target_anchors(remaining, zones)
         rem_bounds = remaining.bounds
-        # `remaining` is immutable throughout this search iteration. Reuse its
-        # boundary instead of rebuilding it for every candidate.
         remaining_boundary = remaining.boundary
-        # A prepared geometry makes the many candidate-rejection checks below
-        # inexpensive. It is only an early ``intersects`` guard: accepted
-        # candidates still use the same exact boolean operations and scoring.
         prepared_remaining = prep(remaining)
 
-        sorted_pieces = sorted(
-            available,
-            key=lambda p: p.area,
-            reverse=True,
-        )
-
-        near_completion = (
-            remaining_area
-            <= max(self.min_remaining_area * 20.0, 200.0)
-        )
+        sorted_pieces = sorted(available, key=lambda p: p.area, reverse=True)
+        near_completion = remaining_area <= max(self.min_remaining_area * 20.0, 200.0)
 
         for piece in sorted_pieces:
             for angle in self.rotations:
@@ -692,12 +1828,7 @@ class GreedyPlacementEngine:
 
                 for zone_x, zone_y in anchors:
                     cand = self._try_placement_rotated(
-                        piece,
-                        rotated,
-                        remaining,
-                        zone_x,
-                        zone_y,
-                        angle,
+                        piece, rotated, remaining, zone_x, zone_y, angle,
                         remaining_area=remaining_area,
                         rem_bounds=rem_bounds,
                         remaining_boundary=remaining_boundary,
@@ -706,20 +1837,11 @@ class GreedyPlacementEngine:
                     if cand is None:
                         continue
 
-                    if cand.coverage < max(
-                        remaining_area * MIN_COVERAGE_RATIO,
-                        MIN_COVERAGE_ABS,
-                    ):
+                    if cand.coverage < max(remaining_area * MIN_COVERAGE_RATIO, MIN_COVERAGE_ABS):
                         continue
 
-                    # ScrapWMS-only: keep source scraps as distinct pieces.
-                    # A single large scrap must not be trimmed into most of the
-                    # current silhouette/residual.
-                    coverage_share = cand.coverage / max(
-                        remaining_area,
-                        EPSILON,
-                    )
-                    if self._is_scrap_wms_inventory and not self.no_cut:
+                    coverage_share = cand.coverage / max(remaining_area, EPSILON)
+                    if self._is_scrap_wms_inventory:
                         max_share = (
                             SCRAP_WMS_MAX_FIRST_PIECE_COVERAGE_RATIO
                             if self._committed_kept_union is None
@@ -734,11 +1856,7 @@ class GreedyPlacementEngine:
                         best_fallback_score = score
                         best_fallback = cand
 
-                    if (
-                        not near_completion
-                        and not self.no_cut
-                        and cand.efficiency < MIN_PLACEMENT_EFFICIENCY
-                    ):
+                    if not near_completion and cand.efficiency < MIN_PLACEMENT_EFFICIENCY:
                         continue
 
                     if (
@@ -753,73 +1871,36 @@ class GreedyPlacementEngine:
                         best_score = score
                         best = cand
 
-                    # PERF FIX: an exact, full-area fit for this piece and
-                    # rotation cannot be improved on by trying a different
-                    # anchor for the SAME piece/rotation — stop searching
-                    # further anchors here and move on to the next
-                    # rotation/piece instead. Does not change which overall
-                    # placement wins.
                     if cand.is_full_fit:
                         break
 
         return best if best is not None else best_fallback
 
-    # ------------------------------------------------------------------
-    # Geometric anchor generation
-    # ------------------------------------------------------------------
-
     def _build_target_anchors(self, remaining, zones):
-        """
-        Generate a compact set of target locations.
-
-        The old implementation searched only around a zone centroid and the
-        whole residual centroid.  That is too restrictive for stars, letters,
-        trees, cars and other highly concave silhouettes.
-
-        We additionally use:
-            • representative point
-            • residual centroid
-            • exterior vertices sampled around the boundary
-            • bounding-box corners
-            • zone centres
-
-        This does NOT change the greedy algorithm; it simply gives the same
-        algorithm meaningful places to try.
-        """
         anchors = []
-
         if remaining is None or remaining.is_empty:
             return anchors
 
-        # Global target anchors.
         try:
             c = remaining.centroid
             anchors.append((c.x, c.y))
         except Exception:
             pass
-
         try:
             rp = remaining.representative_point()
             anchors.append((rp.x, rp.y))
         except Exception:
             pass
 
-        # Structural zones.
         for x, y, _ in zones[:_ZONE_MATCH_LOOKAHEAD]:
             anchors.append((x, y))
 
-        # Boundary vertices are particularly useful for spikes and corners.
-        # Support both Polygon and MultiPolygon residuals.
         try:
-            polygons = _collect_polygons(remaining)
-            polygons = sorted(polygons, key=lambda p: p.area, reverse=True)
+            polygons = sorted(_collect_polygons(remaining), key=lambda p: p.area, reverse=True)
             budget = _MAX_ANCHOR_POINTS
             for poly in polygons[:3]:
                 coords = list(poly.exterior.coords)
-                sampled = self._sample_boundary_points(
-                    coords,
-                    max(2, budget),
-                )
+                sampled = self._sample_boundary_points(coords, max(2, budget))
                 anchors.extend(sampled)
                 budget -= len(sampled)
                 if budget <= 0:
@@ -829,9 +1910,6 @@ class GreedyPlacementEngine:
 
         anchors = self._dedupe_points(anchors)
 
-        # Centre, structural zones and actual contour vertices are more useful
-        # than synthetic bounding-box midpoints. Retain the latter only as a
-        # fallback for degenerate inputs, avoiding redundant candidate trials.
         if len(anchors) < _MAX_TARGET_ANCHORS:
             minx, miny, maxx, maxy = remaining.bounds
             anchors.extend([
@@ -848,12 +1926,9 @@ class GreedyPlacementEngine:
     def _sample_boundary_points(coords, max_points):
         if not coords:
             return []
-
-        # Ignore duplicate closing coordinate.
         pts = coords[:-1] if len(coords) > 1 and coords[0] == coords[-1] else coords
         if len(pts) <= max_points:
             return [(float(x), float(y)) for x, y in pts]
-
         step = max(1, len(pts) // max_points)
         result = []
         for i in range(0, len(pts), step):
@@ -865,40 +1940,26 @@ class GreedyPlacementEngine:
 
     @staticmethod
     def _dedupe_points(points, precision=2):
-        out = []
-        seen = set()
-
+        out, seen = [], set()
         for x, y in points:
             key = (round(float(x), precision), round(float(y), precision))
             if key in seen:
                 continue
             seen.add(key)
             out.append((float(x), float(y)))
-
         return out
 
     @staticmethod
     def _sample_piece_anchor_points(polygon, max_points=_MAX_PIECE_ANCHOR_POINTS):
-        """Return a few meaningful boundary points from a rotated scrap.
-
-        Vertex-to-boundary alignment is much more useful for puzzle fitting than
-        moving only the centroid to a target point.  Keep this list deliberately
-        small so the search remains fast.
-        """
         try:
             coords = list(polygon.exterior.coords)
         except Exception:
             return []
-
         if len(coords) <= 1:
             return []
-
         pts = coords[:-1] if coords[0] == coords[-1] else coords
         if len(pts) <= max_points:
             return [(float(x), float(y)) for x, y in pts]
-
-        # Evenly sample actual polygon vertices so sharp/irregular corners are
-        # represented without scanning every vertex.
         step = max(1, len(pts) // max_points)
         sampled = []
         for i in range(0, len(pts), step):
@@ -910,125 +1971,66 @@ class GreedyPlacementEngine:
 
     @staticmethod
     def _boundary_metrics(kept, remaining, remaining_boundary=None):
-        """Return (shared_boundary_ratio, perimeter_delta_ratio).
-
-        The residual target boundary contains both the original silhouette
-        boundary and the boundaries created by already-placed pieces.  A kept
-        piece that shares more of its perimeter with that boundary forms a
-        tighter, more puzzle-like arrangement.
-        """
+        """(shared_boundary_ratio, perimeter_delta_ratio) -- used by large mode."""
         if kept is None or kept.is_empty:
             return 0.0, 1.0
-
         try:
             piece_boundary = kept.boundary
             piece_perimeter = float(piece_boundary.length)
             if piece_perimeter <= EPSILON:
                 return 0.0, 1.0
-
             if remaining_boundary is None:
                 remaining_boundary = remaining.boundary
             shared = float(piece_boundary.intersection(remaining_boundary).length)
             shared = max(0.0, min(shared, piece_perimeter))
-
-            # P(residual after) ~= P(residual before) + P(piece) - 2*shared.
-            # Normalise the added perimeter so lower growth is preferred.
             perimeter_delta = max(0.0, piece_perimeter - 2.0 * shared)
             delta_ratio = perimeter_delta / max(piece_perimeter, EPSILON)
             return shared / piece_perimeter, max(0.0, min(1.0, delta_ratio))
         except Exception:
             return 0.0, 1.0
 
-    # ------------------------------------------------------------------
-    # Hard physical non-overlap check
-    # ------------------------------------------------------------------
+    @staticmethod
+    def _boundary_metrics_tol(kept, boundary_buffered):
+        """Tolerant boundary metrics for the raster engines.
+
+        `boundary_buffered` is remaining.boundary.buffer(CONTACT_TOL); this
+        keeps contact detection robust against tiny floating-point gaps.
+        """
+        if kept is None or kept.is_empty:
+            return 0.0, 1.0
+        try:
+            pb = kept.boundary
+            perimeter = float(pb.length)
+            if perimeter <= EPSILON:
+                return 0.0, 1.0
+            shared = float(pb.intersection(boundary_buffered).length)
+            shared = max(0.0, min(shared, perimeter))
+            delta = max(0.0, perimeter - 2.0 * shared) / perimeter
+            return shared / perimeter, max(0.0, min(1.0, delta))
+        except Exception:
+            return 0.0, 1.0
 
     def _in_target_overlap_with_previous(self, placed, remaining) -> float:
-        """Return positive-area overlap with already-used target material.
-
-        ``remaining`` is the target minus the already committed kept pieces.
-        Therefore any portion of the candidate that lies inside the target but
-        outside ``remaining`` would physically land on a previous piece.
-        """
+        """Positive-area overlap with already-used target material (large mode)."""
         try:
             inside_target = safe_intersection(placed, self.target_polygon)
             if inside_target is None or inside_target.is_empty:
                 return 0.0
-
             candidate_kept = safe_intersection(inside_target, remaining)
             if candidate_kept is None or candidate_kept.is_empty:
                 return polygon_area_safe(inside_target)
-
             overlap_geom = safe_difference(inside_target, candidate_kept)
             return polygon_area_safe(overlap_geom)
         except Exception:
-            # Hard constraint: geometry uncertainty fails closed.
             return float("inf")
 
     # ------------------------------------------------------------------
-    # Local translation search
-    # ------------------------------------------------------------------
-
-    def _build_search_offsets(
-        self,
-        piece_size: float,
-        step: float,
-        refine: bool = False,
-    ):
-        """
-        Compact multi-resolution translation offsets.
-
-        The previous implementation used only a 9-point local grid.  That can
-        miss the correct placement by a large distance for irregular scraps.
-        We retain the same local search concept but add a bounded coarse grid
-        and a small refinement grid.
-        """
-        if piece_size <= 1:
-            return [(0.0, 0.0)]
-
-        offsets = []
-
-        # Coarse search.
-        for ox in _COARSE_OFFSETS:
-            for oy in _COARSE_OFFSETS:
-                offsets.append((ox * step, oy * step))
-
-        # Fine search is retained for strict whole-piece/no-cut mode.
-        # Tangram/cut mode uses only the compact 3x3 search for speed.
-        if self.no_cut and refine:
-            fine = (-0.5, 0.0, 0.5)
-            fine_step = step * 0.5
-            for ox in fine:
-                for oy in fine:
-                    offsets.append((ox * fine_step, oy * fine_step))
-
-        # Remove duplicates.
-        return self._dedupe_points(offsets)
-
-    def _get_search_offsets(self, piece_size: float, step: float):
-        """Return cached translation offsets for the current search mode."""
-        key = (
-            round(float(piece_size), 3),
-            round(float(step), 3),
-            bool(self.no_cut),
-        )
-        cached = self._offset_cache.get(key)
-        if cached is None:
-            cached = self._build_search_offsets(
-                piece_size,
-                step,
-                refine=self.no_cut,
-            )
-            self._offset_cache[key] = cached
-        return cached
-
-    # ------------------------------------------------------------------
-    # Placement evaluation
+    # Large-pieces placement evaluation (legacy)
     # ------------------------------------------------------------------
 
     def _try_placement_rotated(
         self,
-        piece: InventoryPiece,
+        piece,
         rotated,
         remaining,
         zone_x: float,
@@ -1039,17 +2041,6 @@ class GreedyPlacementEngine:
         remaining_boundary=None,
         prepared_remaining=None,
     ) -> Optional[_Candidate]:
-        """Evaluate one pre-rotated scrap around one geometric target anchor.
-
-        The existing cut/no-cut behaviour is preserved.  The placement search is
-        improved in two ways:
-
-        1. A few actual scrap boundary points are aligned to the target/residual
-           boundary, rather than relying only on centroid-to-centroid placement.
-        2. Candidate ranking includes shared perimeter and perimeter growth, so
-           pieces naturally attach to the silhouette or previously occupied
-           boundaries instead of floating awkwardly through the centre.
-        """
         try:
             if remaining_area is None:
                 remaining_area = polygon_area_safe(remaining)
@@ -1059,13 +2050,6 @@ class GreedyPlacementEngine:
             rc = rotated.centroid
             cx, cy = rc.x, rc.y
 
-            width = rotated.bounds[2] - rotated.bounds[0]
-            height = rotated.bounds[3] - rotated.bounds[1]
-            piece_size = max(width, height, 1.0)
-
-            # Keep exploration compact for speed.
-            step = max(8.0, min(24.0, piece_size * 0.16))
-
             if rem_bounds is None:
                 rem_bounds = remaining.bounds
             if remaining_boundary is None:
@@ -1073,167 +2057,100 @@ class GreedyPlacementEngine:
             if prepared_remaining is None:
                 prepared_remaining = prep(remaining)
 
-            # First try centroid alignment, then a few true boundary-point
-            # alignments.  Boundary alignment is the critical Tangram/nesting
-            # improvement.
             piece_anchors = [(cx, cy)] + self._sample_piece_anchor_points(rotated)
-
-            # In cut mode each candidate is already generated by aligning a
-            # centre or a real scrap vertex to a target anchor. Repeating five
-            # nearby translations for every such alignment is expensive and
-            # largely redundant; use the direct alignment only. Strict no-cut
-            # mode retains its local refinement because it must land an entire
-            # untrimmed scrap within the residual region.
-            local_offsets = self._get_search_offsets(piece_size, step)
-            if not self.no_cut:
-                local_offsets = [(0.0, 0.0)]
+            base_translations = self._dedupe_points(
+                [(zone_x - ax, zone_y - ay) for ax, ay in piece_anchors]
+            )
 
             best_local = None
 
-            for anchor_x, anchor_y in piece_anchors:
-                base_tx = zone_x - anchor_x
-                base_ty = zone_y - anchor_y
+            for tx, ty in base_translations:
+                test_piece = translate_polygon(rotated, tx, ty)
+                if test_piece is None or test_piece.is_empty:
+                    continue
 
-                for ox, oy in local_offsets:
-                    tx = base_tx + ox
-                    ty = base_ty + oy
-                    test_piece = translate_polygon(rotated, tx, ty)
+                tb = test_piece.bounds
+                if (
+                    tb[2] < rem_bounds[0] or tb[0] > rem_bounds[2]
+                    or tb[3] < rem_bounds[1] or tb[1] > rem_bounds[3]
+                ):
+                    continue
 
-                    if test_piece is None or test_piece.is_empty:
-                        continue
+                if (
+                    tb[0] >= self._env_minx and tb[1] >= self._env_miny
+                    and tb[2] <= self._env_maxx and tb[3] <= self._env_maxy
+                ):
+                    placed = test_piece
+                else:
+                    placed = quick_intersection(test_piece, self._bounds_polygon)
+                if placed is None or placed.is_empty:
+                    continue
 
-                    tb = test_piece.bounds
-                    if (
-                        tb[2] < rem_bounds[0]
-                        or tb[0] > rem_bounds[2]
-                        or tb[3] < rem_bounds[1]
-                        or tb[1] > rem_bounds[3]
-                    ):
-                        continue
+                physical_overlap = self._in_target_overlap_with_previous(placed, remaining)
+                if physical_overlap > PLACEMENT_OVERLAP_TOLERANCE:
+                    continue
 
-                    # Cheap environment clipping first.  Because the
-                    # environment is an axis-aligned rectangle, a bounds check
-                    # is enough to avoid a Shapely intersection for candidates
-                    # already fully inside it.
-                    if (
-                        tb[0] >= self._env_minx
-                        and tb[1] >= self._env_miny
-                        and tb[2] <= self._env_maxx
-                        and tb[3] <= self._env_maxy
-                    ):
-                        placed = test_piece
-                    else:
-                        placed = quick_intersection(test_piece, self._bounds_polygon)
-                    if placed is None or placed.is_empty:
-                        continue
+                if not prepared_remaining.intersects(placed):
+                    continue
 
-                    # HARD C2: reject a source scrap that lands on top of an
-                    # already committed scrap inside the target.
-                    physical_overlap = self._in_target_overlap_with_previous(
-                        placed, remaining
-                    )
-                    if physical_overlap > PLACEMENT_OVERLAP_TOLERANCE:
-                        continue
+                if prepared_remaining.contains(placed):
+                    intersection = placed
+                else:
+                    intersection = quick_intersection(placed, remaining)
+                if intersection is None or intersection.is_empty:
+                    continue
 
-                    # The residual target is the authoritative no-overlap mask.
-                    # This fast prepared check avoids costly overlay work for
-                    # translations that cannot contribute any target area.
-                    if not prepared_remaining.intersects(placed):
-                        continue
+                clipped = _largest_valid_polygon(intersection)
+                if clipped is None or clipped.is_empty:
+                    continue
 
-                    # A fully contained candidate is its own intersection.
-                    # Avoiding the overlay here is exact (not an approximation)
-                    # and saves most of the work for interior placements.
-                    if prepared_remaining.contains(placed):
-                        intersection = placed
-                    else:
-                        intersection = quick_intersection(placed, remaining)
-                    if intersection is None or intersection.is_empty:
-                        continue
+                area = polygon_area_safe(clipped)
+                if area < max(remaining_area * MIN_COVERAGE_RATIO, MIN_COVERAGE_ABS):
+                    continue
 
-                    clipped = _largest_valid_polygon(intersection)
-                    if clipped is None or clipped.is_empty:
-                        continue
-
-                    area = polygon_area_safe(clipped)
-                    if area < max(
-                        remaining_area * MIN_COVERAGE_RATIO,
-                        MIN_COVERAGE_ABS,
-                    ):
-                        continue
-
-                    # ScrapWMS-only real clearance: kept pieces must be separated
-                    # by a small geometric gap. The outer target boundary is not
-                    # included in this check, so a piece may still meet the target
-                    # silhouette boundary exactly.
-                    if (
-                        self._is_scrap_wms_inventory
-                        and not self.no_cut
-                        and self._committed_kept_union is not None
-                        and not self._committed_kept_union.is_empty
-                    ):
-                        try:
-                            if clipped.distance(self._committed_kept_union) < (
-                                SCRAP_WMS_MIN_PIECE_GAP - EPSILON
-                            ):
-                                continue
-                        except Exception:
+                if (
+                    self._is_scrap_wms_inventory
+                    and self._committed_kept_union is not None
+                    and not self._committed_kept_union.is_empty
+                ):
+                    try:
+                        if clipped.distance(self._committed_kept_union) < (
+                            SCRAP_WMS_MIN_PIECE_GAP - EPSILON
+                        ):
                             continue
+                    except Exception:
+                        continue
 
-                    landed_area = polygon_area_safe(placed)
-                    fit_ratio = min(1.0, area / max(landed_area, EPSILON))
-                    coverage_ratio = min(1.0, area / max(remaining_area, EPSILON))
+                landed_area = polygon_area_safe(placed)
+                fit_ratio = min(1.0, area / max(landed_area, EPSILON))
+                coverage_ratio = min(1.0, area / max(remaining_area, EPSILON))
 
-                    boundary_contact, perimeter_delta = self._boundary_metrics(
-                        clipped, remaining, remaining_boundary
-                    )
-                    perimeter_compactness = 1.0 - perimeter_delta
-                    full_fit = 1.0 if fit_ratio >= 0.995 else 0.0
+                boundary_contact, perimeter_delta = self._boundary_metrics(
+                    clipped, remaining, remaining_boundary)
+                perimeter_compactness = 1.0 - perimeter_delta
+                full_fit = 1.0 if fit_ratio >= 0.995 else 0.0
 
-                    if self.no_cut:
-                        local_score = (
-                            0.56 * fit_ratio
-                            + 0.18 * coverage_ratio
-                            + 0.18 * boundary_contact
-                            + 0.08 * perimeter_compactness
-                            + 0.30 * full_fit
-                        )
-                    else:
-                        # Cut mode: choose candidates that cover the residual target
-                        # efficiently AND attach cleanly to its current boundary.
-                        # Coverage remains important, but perimeter/interface quality
-                        # now has enough influence to prevent awkward central blobs.
-                        local_score = (
-                            0.32 * coverage_ratio
-                            + 0.22 * fit_ratio
-                            + PERIMETER_CONTACT_WEIGHT * boundary_contact
-                            + PERIMETER_COMPACTNESS_WEIGHT * perimeter_compactness
-                            + 0.06 * full_fit
-                        )
+                local_score = (
+                    0.32 * coverage_ratio
+                    + 0.22 * fit_ratio
+                    + PERIMETER_CONTACT_WEIGHT * boundary_contact
+                    + PERIMETER_COMPACTNESS_WEIGHT * perimeter_compactness
+                    + 0.06 * full_fit
+                )
 
-                    if best_local is None or local_score > best_local[0]:
-                        best_local = (
-                            local_score,
-                            area,
-                            tx,
-                            ty,
-                            boundary_contact,
-                            perimeter_delta,
-                        )
+                if best_local is None or local_score > best_local[0]:
+                    best_local = (local_score, area, tx, ty, boundary_contact, perimeter_delta)
 
             if best_local is None:
                 return None
 
             _, _, dx, dy, _, _ = best_local
 
-            # Robust final geometry only once.
             final_test_piece = translate_polygon(rotated, dx, dy)
-            final_bounds = final_test_piece.bounds
+            fb = final_test_piece.bounds
             if (
-                final_bounds[0] >= self._env_minx
-                and final_bounds[1] >= self._env_miny
-                and final_bounds[2] <= self._env_maxx
-                and final_bounds[3] <= self._env_maxy
+                fb[0] >= self._env_minx and fb[1] >= self._env_miny
+                and fb[2] <= self._env_maxx and fb[3] <= self._env_maxy
             ):
                 placed = final_test_piece
             else:
@@ -1248,7 +2165,6 @@ class GreedyPlacementEngine:
 
             if (
                 self._is_scrap_wms_inventory
-                and not self.no_cut
                 and self._committed_kept_union is not None
                 and not self._committed_kept_union.is_empty
             ):
@@ -1260,74 +2176,42 @@ class GreedyPlacementEngine:
                 except Exception:
                     return None
 
-            # Recheck C2 on robust geometry after the winning translation was
-            # selected.
-            physical_overlap = self._in_target_overlap_with_previous(
-                placed, remaining
-            )
+            physical_overlap = self._in_target_overlap_with_previous(placed, remaining)
             if physical_overlap > PLACEMENT_OVERLAP_TOLERANCE:
                 return None
 
-            # Recompute the final perimeter metrics on robust geometry.
             boundary_contact, perimeter_delta = self._boundary_metrics(
-                final_clipped_piece, remaining, remaining_boundary
-            )
+                final_clipped_piece, remaining, remaining_boundary)
 
-            if self.no_cut:
-                # Preserve original whole-piece semantics exactly.
-                landed_area = polygon_area_safe(placed)
-                kept_area = polygon_area_safe(final_clipped_piece)
-                if kept_area / max(landed_area, EPSILON) < WHOLE_PIECE_MIN_CONTAINMENT:
-                    return None
-
-                final_clipped_piece = placed
-                waste_poly = Polygon()
-                cut_lines = []
-                boundary_contact, perimeter_delta = self._boundary_metrics(
-                    final_clipped_piece, remaining, remaining_boundary
-                )
-            else:
-                # Tangram/cut mode: keep only the portion in the residual target,
-                # and preserve the discarded material as waste/cut geometry.
-                waste = safe_difference(placed, final_clipped_piece)
-                waste_poly = _largest_valid_polygon(waste) or Polygon()
-                cut_lines = extract_cut_lines(placed, final_clipped_piece)
+            waste = safe_difference(placed, final_clipped_piece)
+            waste_poly = _largest_valid_polygon(waste) or Polygon()
+            cut_lines = extract_cut_lines(placed, final_clipped_piece)
 
             return _Candidate(
-                piece=piece,
-                angle=angle,
-                dx=dx,
-                dy=dy,
-                transformed=placed,
-                intersection=final_clipped_piece,
-                waste=waste_poly,
-                zone_x=zone_x,
-                zone_y=zone_y,
-                cut_lines=cut_lines,
+                piece=piece, angle=angle, dx=dx, dy=dy,
+                transformed=placed, intersection=final_clipped_piece, waste=waste_poly,
+                zone_x=zone_x, zone_y=zone_y, cut_lines=cut_lines,
                 boundary_contact_ratio=boundary_contact,
                 perimeter_delta_ratio=perimeter_delta,
+                placement_mode=self.placement_mode,
             )
 
         except Exception as exc:
-            logger.debug(
-                "_try_placement_rotated failed (piece=%s angle=%.0f): %s",
-                piece.piece_id,
-                angle,
-                exc,
-            )
+            logger.debug("_try_placement_rotated failed (piece=%s angle=%.0f): %s",
+                         piece.piece_id, angle, exc)
             return None
 
     # ------------------------------------------------------------------
     # Cut-geometry-only visual source selection
     # ------------------------------------------------------------------
-    def _prepare_cut_geometry_visuals(self, layout: Layout) -> None:
-        """Prepare source-scrap/cut geometry for Panel 1 and Panel 2 only.
 
-        The committed ``intersection_with_target`` geometry is never changed.
-        Panel 3 therefore keeps the exact existing final output.
+    def _prepare_cut_geometry_visuals(self, layout: Layout) -> None:
+        """Prepare Panel 1/2 source-cut visuals from the actual placed scraps.
+
+        `transformed_polygon` is the real scrap, `intersection_with_target` the
+        retained piece.  No second inventory search, no synthetic scrap.
+        Visualisation only: placement/scoring/coverage are not touched.
         """
-        # Large-piece mode is deliberately untouched: retain the original
-        # landed scrap, waste, and physical cut lines exactly as before.
         if self.placement_mode == PLACEMENT_MODE_CUT_LARGE:
             for pp in layout.placed_pieces:
                 pp.cut_visual_polygon = pp.transformed_polygon
@@ -1343,520 +2227,84 @@ class GreedyPlacementEngine:
             )
             return
 
-        # The two requested modes use inventory scraps selected against each
-        # already-correct final retained region. No placement/scoring geometry is
-        # modified here; this is only the Panel 1 / Panel 2 source representation.
         for pp in layout.placed_pieces:
+            source = getattr(pp, "transformed_polygon", None)
+            kept = getattr(pp, "intersection_with_target", None)
+
             pp.cut_visual_polygon = None
             pp.cut_visual_waste = None
             pp.cut_visual_lines = []
             pp.cut_visual_piece_id = None
 
-        if not layout.placed_pieces:
-            return
-
-        final_items = sorted(
-            layout.placed_pieces,
-            key=lambda pp: polygon_area_safe(pp.intersection_with_target),
-            reverse=True,
-        )
-        used_source_ids = set()
-        self._visual_existing_pieces_for_score = list(final_items)
-
-        for pp in final_items:
-            kept = pp.intersection_with_target
+            if source is None or source.is_empty:
+                continue
             if kept is None or kept.is_empty:
                 continue
 
-            selected = self._select_cut_geometry_visual_source(
-                kept,
-                used_source_ids,
-                preferred_piece_id=getattr(pp.piece, "piece_id", None),
-            )
-            if selected is None:
-                # Should not normally happen: the synthetic fallback inside
-                # _select_cut_geometry_visual_source guarantees a visible
-                # source whenever `kept` is a valid, positive-area polygon.
-                # If it still fails (degenerate geometry), leave this piece's
-                # visual fields empty rather than falling back to an unrelated
-                # large scrap in these two modes.
-                continue
+            waste = getattr(pp, "waste_polygon", None)
+            if waste is None or waste.is_empty:
+                try:
+                    waste = _largest_valid_polygon(safe_difference(source, kept))
+                except Exception:
+                    waste = None
 
-            source_piece, source_polygon, waste_polygon, cut_lines, _ = selected
-            pp.cut_visual_polygon = source_polygon
-            pp.cut_visual_waste = waste_polygon
+            cut_lines = list(getattr(pp, "cut_lines", []) or [])
+            if not cut_lines and not self._whole_piece_mode:
+                try:
+                    cut_lines = extract_cut_lines(source, kept)
+                except Exception:
+                    cut_lines = []
+
+            pp.cut_visual_polygon = source
+            pp.cut_visual_waste = waste
             pp.cut_visual_lines = cut_lines
-            pp.cut_visual_piece_id = source_piece.piece_id
-            used_source_ids.add(source_piece.piece_id)
+            pp.cut_visual_piece_id = pp.piece.piece_id
 
-        # DIAGNOSTIC: confirms Phase 3 actually generated visual sources for
-        # this run. If this line is missing from your terminal log entirely,
-        # you are looking at output from a stale/cached process — fully
-        # restart `streamlit run app.py`. If this line IS present but shows
-        # 0 pieces with a source, the bug is inside the selection/synthetic
-        # logic below and needs further investigation. If it shows pieces > 0
-        # but Panel 1 still shows nothing, the bug is in app.py's plotting
-        # code, not here.
         logger.info(
-            "[CUT-VISUAL DIAGNOSTIC] mode=%s: %d/%d pieces got a visual source",
+            "[CUT-VISUAL DIAGNOSTIC] mode=%s: %d/%d pieces use their actual "
+            "placed inventory source",
             self.placement_mode,
             sum(1 for pp in layout.placed_pieces if pp.cut_visual_polygon is not None),
             len(layout.placed_pieces),
         )
 
-    def _select_cut_geometry_visual_source(
-        self,
-        kept,
-        used_source_ids,
-        preferred_piece_id=None,
-    ):
-        """Select a nearby inventory scrap for the existing final piece.
-
-        The search is visualization-only and never changes the committed layout.
-
-        Near fitting:
-            The complete source scrap stays inside the target boundary, contains
-            the final kept piece, and is only slightly larger than that piece.
-            The source is then trimmed to the kept piece; its excess is shown as
-            light-red waste and the trim is shown as red cut lines.
-
-        Completely fit to boundary:
-            The complete source scrap must stay inside the target boundary and
-            contain the final kept piece. It is then trimmed to the kept piece.
-            Thus both the source scrap and every displayed cut line remain inside
-            the target boundary.
-
-        If no real inventory piece satisfies the (deliberately tight) search
-        window below, a synthetic source is generated instead
-        (`_synthetic_visual_source`) so Panel 1/2 never render an empty
-        "before cutting" view for these two modes.
-        """
-        kept_area = polygon_area_safe(kept)
-        if kept_area <= EPSILON:
+    def _try_placement(self, piece, remaining, zone_x, zone_y, angle) -> Optional[_Candidate]:
+        """Backwards-compatible wrapper (large mode)."""
+        # Preserve the near-fit waste limit for direct API probes as well as
+        # for the raster engine.
+        if (
+            self.placement_mode == PLACEMENT_MODE_CUT_NEAR_FIT
+            and piece.area > polygon_area_safe(remaining) / (1.0 - NEAR_FIT_MAX_OUTSIDE_RATIO)
+        ):
             return None
-
-        near_mode = self.placement_mode == PLACEMENT_MODE_CUT_NEAR_FIT
-        fit_mode = self.placement_mode == PLACEMENT_MODE_FIT_BOUNDARY
-        if not (near_mode or fit_mode):
-            return None
-
-        best = None
-        best_score = float("-inf")
-
-        if self.inventory:
-            # Local area windows prevent large-piece scraps from being selected
-            # for the two new modes. The windows are deliberately tight enough
-            # to make the displayed source visibly close to the final retained
-            # region while retaining enough inventory choices for real
-            # silhouettes.
-            if near_mode:
-                min_retained_ratio = CUT_VISUAL_NEAR_MIN_A1_A2
-                max_retained_ratio = CUT_VISUAL_NEAR_MAX_A1_A2
-            else:
-                min_retained_ratio = 0.60
-                max_retained_ratio = 0.995
-
-            max_source_area = kept_area / max(min_retained_ratio, EPSILON)
-            min_source_area = kept_area / max(max_retained_ratio, EPSILON)
-
-            ordered_pieces = sorted(
-                self.inventory,
-                key=lambda p: (
-                    abs(
-                        polygon_area_safe(getattr(p, "polygon", None))
-                        / max(kept_area, EPSILON)
-                        - 1.0
-                    ),
-                    polygon_area_safe(getattr(p, "polygon", None)),
-                ),
-            )
-
-            target = self.target_polygon
-
-            # Use a compact deterministic anchor set. Centroid/representative-
-            # point alignment plus boundary points catches the marked local
-            # near-fit shapes without introducing an expensive continuous
-            # search.
-            kept_anchor_points = [
-                (kept.centroid.x, kept.centroid.y),
-                (kept.representative_point().x, kept.representative_point().y),
-            ]
-            try:
-                kept_anchor_points.extend(
-                    self._sample_boundary_points(
-                        list(kept.exterior.coords),
-                        min(4, max(1, _MAX_PIECE_ANCHOR_POINTS)),
-                    )
-                )
-            except Exception:
-                pass
-            kept_anchor_points = self._dedupe_points(kept_anchor_points)
-
-            kept_tolerance_area = max(
-                kept_area * CUT_VISUAL_CONTAINMENT_TOLERANCE_RATIO,
-                EPSILON,
-            )
-
-            for source_piece in ordered_pieces:
-                piece_id = getattr(source_piece, "piece_id", None)
-                if piece_id in used_source_ids:
-                    continue
-
-                source_base_area = polygon_area_safe(source_piece.polygon)
-                if source_base_area <= EPSILON:
-                    continue
-                if source_base_area + EPSILON < min_source_area:
-                    continue
-                if source_base_area > max_source_area + EPSILON:
-                    continue
-
-                for angle in self.rotations:
-                    source_rotated = self._get_rotated(source_piece, angle)
-                    if source_rotated is None or source_rotated.is_empty:
-                        continue
-
-                    source_anchor_points = [
-                        (source_rotated.centroid.x, source_rotated.centroid.y),
-                    ]
-                    try:
-                        source_anchor_points.extend(
-                            self._sample_piece_anchor_points(source_rotated)
-                        )
-                    except Exception:
-                        pass
-                    source_anchor_points = self._dedupe_points(source_anchor_points)
-
-                    for sx, sy in source_anchor_points:
-                        for kx, ky in kept_anchor_points:
-                            source = translate_polygon(
-                                source_rotated,
-                                kx - sx,
-                                ky - sy,
-                            )
-                            if source is None or source.is_empty:
-                                continue
-
-                            source_area = polygon_area_safe(source)
-                            if source_area <= EPSILON:
-                                continue
-                            if source_area + EPSILON < kept_area:
-                                continue
-                            if source_area > max_source_area + EPSILON:
-                                continue
-
-                            # The selected source must contain (almost) all of
-                            # the existing retained geometry. Real translated/
-                            # rotated geometry rarely satisfies an exact
-                            # boolean covers(), so allow a small tolerance
-                            # (a tiny leftover sliver of `kept` outside
-                            # `source`) instead of rejecting on any float
-                            # noise.
-                            try:
-                                uncovered = safe_difference(kept, source)
-                                uncovered_area = (
-                                    polygon_area_safe(uncovered)
-                                    if uncovered is not None
-                                    else 0.0
-                                )
-                            except Exception:
-                                continue
-                            if uncovered_area > kept_tolerance_area:
-                                continue
-
-                            retained_ratio = min(
-                                1.0,
-                                kept_area / max(source_area, EPSILON),
-                            )
-                            if retained_ratio < min_retained_ratio:
-                                continue
-                            if near_mode and retained_ratio >= max_retained_ratio:
-                                continue
-
-                            # "Completely fit to boundary" requires the whole
-                            # source scrap to stay inside the target boundary.
-                            # "Near fitting" is allowed a modest excess beyond
-                            # the boundary (much smaller than "large pieces"
-                            # mode) — it only needs to be CLOSE to the target,
-                            # not fully contained by it. Use a tolerance-based
-                            # check instead of an exact covers() predicate.
-                            try:
-                                outside_target = safe_difference(source, target)
-                                outside_area = (
-                                    polygon_area_safe(outside_target)
-                                    if outside_target is not None
-                                    else 0.0
-                                )
-                            except Exception:
-                                continue
-
-                            if fit_mode:
-                                source_tolerance_area = max(
-                                    source_area * CUT_VISUAL_CONTAINMENT_TOLERANCE_RATIO,
-                                    EPSILON,
-                                )
-                            else:
-                                # near_mode: allow a modest fraction of the
-                                # source to sit outside the target — enough to
-                                # look "nearly fitting" rather than "fully
-                                # inside", but nowhere near the large overhang
-                                # seen in "large pieces" mode.
-                                source_tolerance_area = max(
-                                    source_area * NEAR_FIT_MAX_OUTSIDE_RATIO,
-                                    EPSILON,
-                                )
-                            if outside_area > source_tolerance_area:
-                                continue
-
-                            inside_ratio = 1.0 - min(
-                                1.0,
-                                outside_area / max(source_area, EPSILON),
-                            )
-
-                            visual_source = source
-                            visual_waste_geom = safe_difference(source, kept)
-                            visual_waste = _largest_valid_polygon(
-                                visual_waste_geom
-                            ) or Polygon()
-                            visual_cut_lines = self._clip_cut_lines_to_target(
-                                extract_cut_lines(source, kept)
-                            )
-
-                            # The amount of cut geometry is a useful secondary
-                            # measure of how closely the source shape matches
-                            # the final region.
-                            cut_length = sum(
-                                getattr(cl.geometry, "length", 0.0)
-                                for cl in visual_cut_lines
-                            )
-                            cut_complexity = cut_length / max(kept.length, EPSILON)
-
-                            # Penalise unnecessary overlap with already-
-                            # retained pieces, but do not reject a visually
-                            # valid source merely because two boundaries touch
-                            # or slightly overlap near a corner.
-                            overlap_penalty = 0.0
-                            for other_pp in self._visual_existing_pieces_for_score:
-                                other = getattr(
-                                    other_pp, "intersection_with_target", None
-                                )
-                                if (
-                                    other is None
-                                    or other.is_empty
-                                    or other.equals(kept)
-                                ):
-                                    continue
-                                try:
-                                    overlap = safe_intersection(source, other)
-                                    overlap_area = polygon_area_safe(overlap)
-                                    overlap_penalty += min(
-                                        0.25,
-                                        overlap_area / max(source_area, EPSILON),
-                                    )
-                                except Exception:
-                                    pass
-
-                            if near_mode:
-                                # Near fit strongly favours A1/A2 close to 1
-                                # and a short trimming boundary. This prevents
-                                # large scraps from reproducing the
-                                # large-piece output.
-                                score = (
-                                    0.58 * retained_ratio
-                                    + 0.32 * (1.0 - min(1.0, cut_complexity))
-                                    + 0.10 * inside_ratio
-                                    - overlap_penalty
-                                )
-                            else:
-                                # Complete-fit mode favours the largest source
-                                # that still fits entirely inside the target
-                                # and is reasonably close to the local final
-                                # region.
-                                score = (
-                                    0.55 * retained_ratio
-                                    + 0.35 * (1.0 - min(1.0, cut_complexity))
-                                    + 0.10 * inside_ratio
-                                    - overlap_penalty
-                                )
-
-                            candidate = (
-                                source_piece,
-                                visual_source,
-                                visual_waste,
-                                visual_cut_lines,
-                                retained_ratio,
-                            )
-                            if score > best_score:
-                                best_score = score
-                                best = candidate
-
-        if best is not None:
-            return best
-
-        # No real inventory scrap satisfied the strict window above (this is
-        # common: the inventory does not always contain a piece whose shape
-        # happens to closely surround a given final kept region). Build a
-        # guaranteed, mode-appropriate synthetic "before cutting" source so
-        # the UI always shows the requested light-red scrap + red cut line
-        # for near-fit / fit-to-boundary modes.
-        synthetic_source = self._synthetic_visual_source(kept, self.placement_mode)
-        if synthetic_source is None or synthetic_source.is_empty:
-            return None
-
-        visual_waste_geom = safe_difference(synthetic_source, kept)
-        visual_waste = _largest_valid_polygon(visual_waste_geom) or Polygon()
-        visual_cut_lines = self._clip_cut_lines_to_target(
-            extract_cut_lines(synthetic_source, kept)
-        )
-        synthetic_piece = SimpleNamespace(
-            piece_id=f"synthetic_{self.placement_mode}_{id(kept)}"
-        )
-        retained_ratio = min(
-            1.0,
-            kept_area / max(polygon_area_safe(synthetic_source), EPSILON),
-        )
-
-        return (
-            synthetic_piece,
-            synthetic_source,
-            visual_waste,
-            visual_cut_lines,
-            retained_ratio,
-        )
-
-    def _synthetic_visual_source(self, kept, mode):
-        """Build a guaranteed, mode-appropriate "before cutting" source shape.
-
-        This is used only as a fallback when no real inventory scrap passes
-        the strict search in `_select_cut_geometry_visual_source`. The
-        synthetic source is the kept piece expanded outward by a modest
-        margin (larger for "completely fit to boundary" than for
-        "near fitting"), clipped to stay inside the target polygon. It never
-        changes the committed kept geometry — only what is drawn as the
-        illustrative source scrap and its trim/cut line in Panel 1/2.
-        """
-        if kept is None or kept.is_empty:
-            return None
-
-        kept_area = polygon_area_safe(kept)
-        if kept_area <= EPSILON:
-            return None
-
-        try:
-            minx, miny, maxx, maxy = kept.bounds
-        except Exception:
-            return None
-
-        span = max(maxx - minx, maxy - miny, 1.0)
-
-        if mode == PLACEMENT_MODE_CUT_NEAR_FIT:
-            # Small, visibly "almost fitting" excess.
-            buffer_amount = max(2.0, span * 0.08)
-        else:
-            # PLACEMENT_MODE_FIT_BOUNDARY: a larger scrap that still stays
-            # fully inside the target boundary before being trimmed down.
-            buffer_amount = max(4.0, span * 0.18)
-
-        try:
-            expanded = kept.buffer(buffer_amount, join_style=2)
-        except Exception:
-            return None
-        if expanded is None or expanded.is_empty:
-            return None
-
-        if mode == PLACEMENT_MODE_FIT_BOUNDARY:
-            # Must stay fully inside the target boundary.
-            try:
-                clipped = safe_intersection(expanded, self.target_polygon)
-            except Exception:
-                clipped = expanded
-        else:
-            # Near-fit: leave the small buffered excess as-is. Since the kept
-            # piece typically already touches the target boundary in several
-            # places, the buffer naturally pokes slightly past the boundary
-            # there — which is exactly the "nearly fitting, small excess
-            # outside" look, as opposed to "fully inside" (fit-to-boundary)
-            # or "large overhang" (large-pieces mode).
-            clipped = expanded
-
-        clipped = _largest_valid_polygon(clipped)
-        if clipped is None or clipped.is_empty:
-            return None
-
-        # If clipping against the target collapsed the buffer back down to
-        # (approximately) the kept piece itself, there is nothing meaningful
-        # to show as "before cutting" excess.
-        if polygon_area_safe(clipped) <= kept_area + EPSILON:
-            return None
-
-        return clipped
-
-    def _clip_cut_lines_to_target(self, cut_lines):
-        """Keep visualization cut-line geometry inside the target boundary."""
-        clipped_lines = []
-        for cut_line in cut_lines or []:
-            geom = getattr(cut_line, "geometry", None)
-            if geom is None or geom.is_empty:
-                continue
-            try:
-                clipped = geom.intersection(self.target_polygon)
-            except Exception:
-                continue
-            if clipped is None or clipped.is_empty:
-                continue
-            if hasattr(clipped, "geoms") and not isinstance(clipped, LineString):
-                parts = list(clipped.geoms)
-            else:
-                parts = [clipped]
-            for part in parts:
-                if isinstance(part, LineString) and not part.is_empty:
-                    clipped_lines.append(CutLine(part))
-        return clipped_lines
-
-    def _try_placement(
-        self,
-        piece: InventoryPiece,
-        remaining,
-        zone_x: float,
-        zone_y: float,
-        angle: float,
-    ) -> Optional[_Candidate]:
-        """Backwards-compatible wrapper."""
         rotated = self._get_rotated(piece, angle)
         if rotated is None or rotated.is_empty:
             return None
+        return self._try_placement_rotated(piece, rotated, remaining, zone_x, zone_y, angle)
 
-        return self._try_placement_rotated(
-            piece,
-            rotated,
-            remaining,
-            zone_x,
-            zone_y,
-            angle,
-        )
+    @staticmethod
+    def _build_search_offsets(piece_size: float, step: float, refine: bool = False):
+        """Legacy compact 3x3 local-search offsets."""
+        delta = max(0.0, float(step))
+        return [(dx, dy) for dy in (-delta, 0.0, delta) for dx in (-delta, 0.0, delta)]
+
+    def _select_cut_geometry_visual_source(self, kept, used_source_ids, preferred_piece_id=None):
+        """Never substitute a synthetic source for database-backed scraps."""
+        if self._is_scrap_wms_inventory:
+            return None
+        for piece in self.inventory:
+            if piece.piece_id == preferred_piece_id and piece.piece_id not in used_source_ids:
+                return piece
+        return None
 
     # ------------------------------------------------------------------
-    # Secondary gap filling
+    # Large-pieces secondary gap filling (legacy)
     # ------------------------------------------------------------------
 
-    def _fill_residual_gaps(
-        self,
-        layout: Layout,
-        available: List[InventoryPiece],
-        covered_union,
-    ):
-        """
-        Repeatedly attack every disconnected residual target region.
-
-        This is especially important for star-shaped / concave silhouettes:
-        after a large scrap is trimmed, several independent notches can remain.
-        """
+    def _fill_residual_gaps(self, layout: Layout, available, covered_union):
         max_rounds = max(1, len(available) * 2)
         round_no = 0
-        sorted_available = sorted(
-            available,
-            key=lambda p: p.area,
-            reverse=True,
-        )
+        sorted_available = sorted(available, key=lambda p: p.area, reverse=True)
 
         while available and self._has_coverage_left(layout):
             round_no += 1
@@ -1865,27 +2313,17 @@ class GreedyPlacementEngine:
 
             remaining = layout.remaining_target
             gaps = _collect_polygons(remaining)
-
             if not gaps:
                 break
 
             progress = False
-
-            # Largest residual regions first.
-            gaps = sorted(
-                gaps,
-                key=lambda g: polygon_area_safe(g),
-                reverse=True,
-            )
+            gaps = sorted(gaps, key=lambda g: polygon_area_safe(g), reverse=True)
 
             for gap in gaps:
                 if not available:
                     break
 
-                live_gap = safe_intersection(
-                    gap,
-                    layout.remaining_target,
-                )
+                live_gap = safe_intersection(gap, layout.remaining_target)
                 if live_gap is None or live_gap.is_empty:
                     continue
 
@@ -1895,35 +2333,26 @@ class GreedyPlacementEngine:
                 live_gap_boundary = live_gap.boundary
                 prepared_gap = prep(live_gap)
 
-                # Use representative point as the main anchor because it is
-                # guaranteed to lie inside the polygon, unlike a centroid for
-                # strongly concave gaps.
                 rp = live_gap.representative_point()
                 gx, gy = rp.x, rp.y
 
                 best_gap_cand = None
                 best_gap_score = float("-inf")
+                best_gap_fallback = None
+                best_gap_fallback_score = float("-inf")
 
-                # Include the gap centroid too; it often gives better coverage.
                 anchors = [(gx, gy)]
                 try:
                     gc = live_gap.centroid
                     anchors.append((gc.x, gc.y))
                 except Exception:
                     pass
-
-                # Boundary anchors close spikes/notches very effectively.
                 try:
                     coords = list(live_gap.exterior.coords)
-                    anchors.extend(
-                        self._sample_boundary_points(
-                            coords,
-                            min(8, _MAX_ANCHOR_POINTS),
-                        )
-                    )
+                    anchors.extend(self._sample_boundary_points(
+                        coords, min(8, _MAX_ANCHOR_POINTS)))
                 except Exception:
                     pass
-
                 anchors = self._dedupe_points(anchors)
 
                 for piece in sorted_available:
@@ -1936,12 +2365,7 @@ class GreedyPlacementEngine:
 
                         for ax, ay in anchors:
                             cand = self._try_placement_rotated(
-                                piece,
-                                rotated,
-                                live_gap,
-                                ax,
-                                ay,
-                                angle,
+                                piece, rotated, live_gap, ax, ay, angle,
                                 remaining_area=gap_area,
                                 rem_bounds=live_gap.bounds,
                                 remaining_boundary=live_gap_boundary,
@@ -1952,12 +2376,11 @@ class GreedyPlacementEngine:
 
                             score = cand.placement_score(gap_area)
 
-                            # In the residual pass, a candidate that closes a
-                            # large fraction of this particular gap is preferred.
-                            local_coverage = cand.coverage / max(
-                                gap_area,
-                                EPSILON,
-                            )
+                            if score > best_gap_fallback_score:
+                                best_gap_fallback_score = score
+                                best_gap_fallback = cand
+
+                            local_coverage = cand.coverage / max(gap_area, EPSILON)
                             score += 0.10 * min(1.0, local_coverage)
 
                             if (
@@ -1972,12 +2395,11 @@ class GreedyPlacementEngine:
                                 best_gap_score = score
                                 best_gap_cand = cand
 
-                            # PERF: same full-fit early exit as the primary
-                            # pass — no better placement is possible for this
-                            # piece/rotation once it exactly fills the gap.
                             if cand.is_full_fit:
                                 break
 
+                if best_gap_cand is None:
+                    best_gap_cand = best_gap_fallback
                 if best_gap_cand is None:
                     continue
 
@@ -1985,14 +2407,12 @@ class GreedyPlacementEngine:
                 layout.placed_pieces.append(placed_piece)
 
                 covered_union = self._add_to_union(
-                    covered_union,
-                    placed_piece.intersection_with_target,
-                )
+                    covered_union, placed_piece.intersection_with_target)
                 self._committed_kept_union = covered_union
+                self._committed_landed_union = self._add_to_union(
+                    self._committed_landed_union, placed_piece.transformed_polygon)
                 layout.remaining_target = self._subtract_covered(
-                    self.target_polygon,
-                    covered_union,
-                )
+                    self.target_polygon, covered_union)
 
                 progress = True
 
@@ -2012,14 +2432,20 @@ class GreedyPlacementEngine:
     # ------------------------------------------------------------------
 
     def _commit(self, candidate: _Candidate) -> PlacedPiece:
-        """Convert a winning candidate to the model's PlacedPiece."""
         cut_lines = list(candidate.cut_lines)
         waste = (
             candidate.waste
-            if candidate.waste is not None
-            and not candidate.waste.is_empty
+            if candidate.waste is not None and not candidate.waste.is_empty
             else None
         )
+
+        if self.placement_mode == PLACEMENT_MODE_CUT_NEAR_FIT:
+            logger.info(
+                "[NEAR-FIT] database scrap=%s retained=%.3f coverage=%.2f "
+                "source_area=%.2f rotation=%.0f",
+                candidate.piece.piece_id, candidate.fit_ratio, candidate.coverage,
+                polygon_area_safe(candidate.transformed), candidate.angle,
+            )
 
         return PlacedPiece(
             piece=candidate.piece,
@@ -2036,150 +2462,126 @@ class GreedyPlacementEngine:
     # ------------------------------------------------------------------
 
     def _enforce_no_overlap(self, layout: Layout) -> Layout:
-        """
-        Remove any residual overlap caused by numerical geometry effects.
+        """Final safety net.
 
-        Crucial difference from the previous implementation:
-        we NEVER replace the kept geometry by a clipped full piece unless the
-        mode is explicitly no-cut.  In cut mode, the exact kept shape remains
-        the piece-to-target intersection.
-
-        Therefore:
-            transformed_polygon = original landed scrap
-            intersection_with_target = exact final puzzle piece
+        * kept pieces never overlap each other or leave the target;
+        * near-fit / completely-fit: the FULL raw scraps must not overlap
+          either (unless NEAR_FIT_STRICT_SOURCE_DISJOINT is False for near-fit);
+        * large mode: only the in-target part of the raw scrap is validated
+          (unchanged legacy behaviour).
         """
+        strict_source = self._whole_piece_mode or (
+            self.placement_mode == PLACEMENT_MODE_CUT_NEAR_FIT
+            and NEAR_FIT_STRICT_SOURCE_DISJOINT
+        )
+        check_source = self.placement_mode != PLACEMENT_MODE_CUT_NEAR_FIT or strict_source
+
         union_so_far = None
-        # Final kept puzzle-piece union.
         cleaned = []
-        # In-target portions of original landed scrap footprints. This second
-        # union prevents source scraps themselves from being stacked on top of
-        # one another inside the target.
         landed_union_so_far = None
 
         for pp in layout.placed_pieces:
             poly = pp.intersection_with_target
-
             if poly is None or poly.is_empty:
                 continue
 
-            # The final layout is a *partition* of the silhouette.  Do this
-            # exact clip before removing previous pieces: candidates are
-            # normally made from ``remaining``, but the robust buffered
-            # operations used during search can move a boundary by a few
-            # floating-point units.  Clipping to the original target here
-            # makes the CNC/export geometry authoritative as well.
-            poly = _largest_valid_polygon(safe_intersection(
-                poly,
-                self.target_polygon,
-            ))
+            poly = _largest_valid_polygon(safe_intersection(poly, self.target_polygon))
             if poly is None or poly.is_empty:
                 continue
 
-            # Remove anything already occupied.
             if union_so_far is not None and not union_so_far.is_empty:
-                cleaned_poly = safe_difference(
-                    poly,
-                    union_so_far,
-                )
-
+                # Complete-fit has already cut this polygon to the available
+                # target area.  If a numerical repair still finds an overlap,
+                # reject the later scrap rather than shaving it during final
+                # cleanup.  That makes the result unambiguous: every shown
+                # complete-fit scrap is a single, non-overlapping cut piece.
+                if self._cut_recycle_mode:
+                    try:
+                        if poly.intersection(union_so_far).area > PLACEMENT_OVERLAP_TOLERANCE:
+                            logger.warning(
+                                "Dropping %s: complete-fit overlap detected during final validation.",
+                                pp.piece.piece_id,
+                            )
+                            continue
+                    except Exception:
+                        logger.warning(
+                            "Dropping %s: complete-fit overlap could not be validated.",
+                            pp.piece.piece_id,
+                        )
+                        continue
+                cleaned_poly = safe_difference(poly, union_so_far)
                 if cleaned_poly is None or cleaned_poly.is_empty:
                     continue
-
-                # A placement should normally be a single connected puzzle
-                # piece. Keep the largest component for compatibility with the
-                # existing Polygon-based visualiser.
                 poly = _largest_valid_polygon(cleaned_poly)
-
                 if poly is None or poly.is_empty:
                     continue
-
-                # Use the exact predicate for the final invariant.  The
-                # buffered helper is deliberately tolerant for placement
-                # search, whereas here a shared edge is valid but a positive
-                # shared *area* is never valid.
                 try:
-                    residual_overlap_area = float(
-                        poly.intersection(union_so_far).area
-                    )
+                    residual_overlap_area = float(poly.intersection(union_so_far).area)
                 except Exception:
-                    # If GEOS cannot evaluate the exact predicate, fail
-                    # closed rather than exporting an ambiguous overlap.
-                    logger.warning(
-                        "Dropping %s because final overlap validation failed.",
-                        pp.piece.piece_id,
-                    )
+                    logger.warning("Dropping %s because final overlap validation failed.",
+                                   pp.piece.piece_id)
                     continue
-
                 if residual_overlap_area > EPSILON:
-                    logger.warning(
-                        "Dropping %s because overlap remained after "
-                        "hard enforcement.",
-                        pp.piece.piece_id,
-                    )
+                    logger.warning("Dropping %s because overlap remained after hard enforcement.",
+                                   pp.piece.piece_id)
                     continue
 
             if poly.area < MIN_COVERAGE_ABS:
                 continue
 
-            # HARD C2 on the actual landed scrap footprint inside the target.
-            # We retain transformed_polygon for cut/waste accounting, but its
-            # in-target footprint must not overlap an earlier landed scrap.
-            try:
-                landed_inside_target = safe_intersection(
-                    pp.transformed_polygon,
-                    self.target_polygon,
-                )
-            except Exception:
-                landed_inside_target = None
+            if self._cut_recycle_mode:
+                # Keep the optimizer's non-overlapping cut geometry intact,
+                # then inset its visible/final edge by half the requested
+                # clearance. Adjacent pieces gain a narrow, uniform kerf gap
+                # without making the placement search reject usable scraps.
+                inset = _cutfit_piece_gap(self) * 0.5
+                display_poly = _largest_valid_polygon(poly.buffer(-inset, join_style="mitre"))
+                if display_poly is None or display_poly.is_empty or display_poly.area < MIN_COVERAGE_ABS:
+                    continue
+                poly = display_poly
 
-            if landed_inside_target is None or landed_inside_target.is_empty:
-                continue
-
-            if landed_union_so_far is not None and not landed_union_so_far.is_empty:
+            landed_geom = None
+            if check_source:
                 try:
-                    landed_intersection = safe_intersection(
-                        landed_inside_target,
-                        landed_union_so_far,
-                    )
-                    landed_overlap = (
-                        float(landed_intersection.area)
-                        if landed_intersection is not None
-                        and not landed_intersection.is_empty
-                        else 0.0
+                    landed_geom = (
+                        pp.transformed_polygon if strict_source
+                        else safe_intersection(pp.transformed_polygon, self.target_polygon)
                     )
                 except Exception:
-                    logger.warning(
-                        "Dropping %s because landed-footprint overlap "
-                        "could not be validated.",
-                        pp.piece.piece_id,
-                    )
+                    landed_geom = None
+                if landed_geom is None or landed_geom.is_empty:
                     continue
 
-                if landed_overlap > PLACEMENT_OVERLAP_TOLERANCE:
-                    logger.warning(
-                        "Dropping %s because its landed footprint overlaps "
-                        "an earlier scrap by %.6f area.",
-                        pp.piece.piece_id,
-                        landed_overlap,
-                    )
-                    continue
+                if landed_union_so_far is not None and not landed_union_so_far.is_empty:
+                    try:
+                        li = safe_intersection(landed_geom, landed_union_so_far)
+                        landed_overlap = (
+                            float(li.area) if li is not None and not li.is_empty else 0.0
+                        )
+                    except Exception:
+                        logger.warning("Dropping %s because landed-footprint overlap "
+                                       "could not be validated.", pp.piece.piece_id)
+                        continue
+                    if landed_overlap > PLACEMENT_OVERLAP_TOLERANCE:
+                        logger.warning(
+                            "Dropping %s because its landed footprint overlaps an "
+                            "earlier scrap by %.6f area.", pp.piece.piece_id, landed_overlap)
+                        continue
 
             pp.intersection_with_target = _as_valid(poly)
 
-            # Recompute cuts against the original full landed scrap.
-            if self.no_cut:
+            if self._cut_recycle_mode:
+                # The displayed/placed footprint is exactly the retained cut
+                # geometry.  This prevents any off-target source outline from
+                # visually crossing another complete-fit scrap.
+                pp.transformed_polygon = _as_valid(poly)
+                pp.waste_polygon = None          # keep the cut lines, nothing is wasted
+            elif self._whole_piece_mode:
                 pp.cut_lines = []
                 pp.waste_polygon = None
             else:
-                pp.cut_lines = extract_cut_lines(
-                    pp.transformed_polygon,
-                    pp.intersection_with_target,
-                )
-
-                waste = safe_difference(
-                    pp.transformed_polygon,
-                    pp.intersection_with_target,
-                )
+                pp.cut_lines = extract_cut_lines(pp.transformed_polygon, pp.intersection_with_target)
+                waste = safe_difference(pp.transformed_polygon, pp.intersection_with_target)
                 waste_poly = _largest_valid_polygon(waste)
                 pp.waste_polygon = (
                     _as_valid(waste_poly)
@@ -2188,21 +2590,14 @@ class GreedyPlacementEngine:
                 )
 
             cleaned.append(pp)
-            union_so_far = self._add_to_union(
-                union_so_far,
-                pp.intersection_with_target,
-            )
-            landed_union_so_far = self._add_to_union(
-                landed_union_so_far,
-                landed_inside_target,
-            )
+            union_so_far = self._add_to_union(union_so_far, pp.intersection_with_target)
+            if landed_geom is not None:
+                landed_union_so_far = self._add_to_union(landed_union_so_far, landed_geom)
+            elif self.placement_mode == PLACEMENT_MODE_CUT_NEAR_FIT:
+                landed_union_so_far = self._add_to_union(landed_union_so_far, pp.transformed_polygon)
 
         layout.placed_pieces = cleaned
-        layout.remaining_target = self._subtract_covered(
-            self.target_polygon,
-            union_so_far,
-        )
-
+        layout.remaining_target = self._subtract_covered(self.target_polygon, union_so_far)
         return layout
 
 
@@ -2211,22 +2606,12 @@ class GreedyPlacementEngine:
 # ---------------------------------------------------------------------------
 
 def _largest_valid_polygon(geom) -> Optional[Polygon]:
-    """
-    Return the largest valid Polygon from Polygon/MultiPolygon/GeometryCollection.
-
-    The existing models and visualisers expect one polygon per placed piece.
-    Residual target geometry may still be multipart; this helper is therefore
-    intentionally used only when converting a candidate/kept piece to the
-    single-piece representation expected by the current pipeline.
-    """
+    """Largest valid Polygon from Polygon/MultiPolygon/GeometryCollection."""
     if geom is None or geom.is_empty:
         return None
-
     if isinstance(geom, Polygon):
         return _as_valid(geom)
-
     polys = _collect_polygons(geom)
     if not polys:
         return None
-
     return max(polys, key=lambda p: p.area)

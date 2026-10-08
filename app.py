@@ -554,7 +554,9 @@ def save_three_stage_layout(result, out_path: str) -> None:
                     ha="center", va="center", fontsize=6,
                     color="#222222", zorder=6,
                 )
-        if layout.remaining_target is not None and not layout.remaining_target.is_empty:
+        if (layout.placement_mode != "fit_boundary"
+                and layout.remaining_target is not None
+                and not layout.remaining_target.is_empty):
             add_polygon(
                 ax1,
                 layout.remaining_target,

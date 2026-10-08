@@ -1,0 +1,108 @@
+{
+  "piece_id": "scrap_batch_01_scrap_1~7",
+  "rotation_degrees": 45.0,
+  "position_dx": 52.258,
+  "position_dy": 19.738,
+  "covered_area_world": 769.875,
+  "covered_area_cm2": 0.8554,
+  "waste_area_world": 0.0,
+  "waste_area_cm2": 0.0,
+  "num_cuts": 5,
+  "total_cut_length_world": 111.321,
+  "total_cut_length_cm": 3.7107,
+  "cuts": [
+    {
+      "cut_index": 0,
+      "length_world": 6.1267,
+      "length_cm": 0.2042,
+      "is_straight": false,
+      "num_vertices": 3,
+      "coordinates_world": [
+        [
+          364.507,
+          243.044
+        ],
+        [
+          366.298,
+          241.523
+        ],
+        [
+          369.617,
+          243.326
+        ]
+      ]
+    },
+    {
+      "cut_index": 1,
+      "length_world": 21.0618,
+      "length_cm": 0.7021,
+      "is_straight": true,
+      "num_vertices": 2,
+      "coordinates_world": [
+        [
+          370.787,
+          243.39
+        ],
+        [
+          390.527,
+          236.045
+        ]
+      ]
+    },
+    {
+      "cut_index": 2,
+      "length_world": 33.3937,
+      "length_cm": 1.1131,
+      "is_straight": true,
+      "num_vertices": 2,
+      "coordinates_world": [
+        [
+          390.615,
+          231.934
+        ],
+        [
+          387.863,
+          198.654
+        ]
+      ]
+    },
+    {
+      "cut_index": 3,
+      "length_world": 40.6034,
+      "length_cm": 1.3534,
+      "is_straight": false,
+      "num_vertices": 3,
+      "coordinates_world": [
+        [
+          380.197,
+          207.061
+        ],
+        [
+          369.647,
+          232.824
+        ],
+        [
+          368.279,
+          220.133
+        ]
+      ]
+    },
+    {
+      "cut_index": 4,
+      "length_world": 10.1359,
+      "length_cm": 0.3379,
+      "is_straight": true,
+      "num_vertices": 2,
+      "coordinates_world": [
+        [
+          353.933,
+          235.867
+        ],
+        [
+          361.266,
+          242.865
+        ]
+      ]
+    }
+  ]
+}

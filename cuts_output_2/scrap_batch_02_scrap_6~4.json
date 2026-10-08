@@ -1,0 +1,32 @@
+{
+  "piece_id": "scrap_batch_02_scrap_6~4",
+  "rotation_degrees": 45.0,
+  "position_dx": -93.224,
+  "position_dy": 94.886,
+  "covered_area_world": 296.1,
+  "covered_area_cm2": 0.329,
+  "waste_area_world": 0.0,
+  "waste_area_cm2": 0.0,
+  "num_cuts": 1,
+  "total_cut_length_world": 34.691,
+  "total_cut_length_cm": 1.1564,
+  "cuts": [
+    {
+      "cut_index": 0,
+      "length_world": 34.6906,
+      "length_cm": 1.1564,
+      "is_straight": true,
+      "num_vertices": 2,
+      "coordinates_world": [
+        [
+          203.376,
+          264.719
+        ],
+        [
+          191.894,
+          297.455
+        ]
+      ]
+    }
+  ]
+}

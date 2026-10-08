@@ -94,6 +94,7 @@ class Layout:
     placed_pieces: List[PlacedPiece] = field(default_factory=list)
     remaining_target: Optional[Polygon] = None   # uncovered area remaining
     target_polygon: Optional[Polygon] = None     # original full target
+    placement_mode: str = "cut_large"
 
     @property
     def total_covered_area(self) -> float:

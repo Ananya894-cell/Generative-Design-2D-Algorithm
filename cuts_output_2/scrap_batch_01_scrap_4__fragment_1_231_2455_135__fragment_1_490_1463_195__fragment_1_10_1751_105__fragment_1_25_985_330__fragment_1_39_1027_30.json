@@ -1,0 +1,14 @@
+{
+  "piece_id": "scrap_batch_01_scrap_4__fragment_1_231_2455_135__fragment_1_490_1463_195__fragment_1_10_1751_105__fragment_1_25_985_330__fragment_1_39_1027_30",
+  "rotation_degrees": 180.0,
+  "position_dx": 39.103,
+  "position_dy": -99.239,
+  "covered_area_world": 3.99,
+  "covered_area_cm2": 0.0044,
+  "waste_area_world": 0.0,
+  "waste_area_cm2": 0.0,
+  "num_cuts": 0,
+  "total_cut_length_world": 0,
+  "total_cut_length_cm": 0.0,
+  "cuts": []
+}
