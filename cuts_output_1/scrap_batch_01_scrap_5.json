@@ -1,116 +1,14 @@
 {
   "piece_id": "scrap_batch_01_scrap_5",
-  "rotation_degrees": 315.0,
-  "position_dx": -179.106,
-  "position_dy": 225.754,
-  "covered_area_world": 9742.146,
-  "covered_area_cm2": 10.8246,
+  "rotation_degrees": 200.8,
+  "position_dx": -201.58,
+  "position_dy": 86.213,
+  "covered_area_world": 12911.017,
+  "covered_area_cm2": 14.3456,
   "waste_area_world": 0.0,
   "waste_area_cm2": 0.0,
-  "num_cuts": 5,
-  "total_cut_length_world": 423.875,
-  "total_cut_length_cm": 14.1292,
-  "cuts": [
-    {
-      "cut_index": 0,
-      "length_world": 59.3661,
-      "length_cm": 1.9789,
-      "is_straight": false,
-      "num_vertices": 3,
-      "coordinates_world": [
-        [
-          411.567,
-          265.136
-        ],
-        [
-          378.966,
-          253.448
-        ],
-        [
-          390.745,
-          231.701
-        ]
-      ]
-    },
-    {
-      "cut_index": 1,
-      "length_world": 32.8879,
-      "length_cm": 1.0963,
-      "is_straight": true,
-      "num_vertices": 2,
-      "coordinates_world": [
-        [
-          291.404,
-          288.393
-        ],
-        [
-          283.245,
-          320.253
-        ]
-      ]
-    },
-    {
-      "cut_index": 2,
-      "length_world": 79.5467,
-      "length_cm": 2.6516,
-      "is_straight": false,
-      "num_vertices": 3,
-      "coordinates_world": [
-        [
-          287.268,
-          321.407
-        ],
-        [
-          301.724,
-          292.069
-        ],
-        [
-          325.553,
-          332.395
-        ]
-      ]
-    },
-    {
-      "cut_index": 3,
-      "length_world": 145.4647,
-      "length_cm": 4.8488,
-      "is_straight": false,
-      "num_vertices": 3,
-      "coordinates_world": [
-        [
-          327.01,
-          332.813
-        ],
-        [
-          309.31,
-          280.345
-        ],
-        [
-          371.458,
-          345.569
-        ]
-      ]
-    },
-    {
-      "cut_index": 4,
-      "length_world": 106.6095,
-      "length_cm": 3.5537,
-      "is_straight": false,
-      "num_vertices": 3,
-      "coordinates_world": [
-        [
-          414.573,
-          357.942
-        ],
-        [
-          450.0,
-          362.414
-        ],
-        [
-          426.001,
-          295.697
-        ]
-      ]
-    }
-  ]
+  "num_cuts": 0,
+  "total_cut_length_world": 0,
+  "total_cut_length_cm": 0.0,
+  "cuts": []
 }

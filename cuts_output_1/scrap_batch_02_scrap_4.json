@@ -1,103 +1,14 @@
 {
   "piece_id": "scrap_batch_02_scrap_4",
-  "rotation_degrees": 0.0,
-  "position_dx": -124.903,
-  "position_dy": 156.809,
-  "covered_area_world": 9424.26,
-  "covered_area_cm2": 10.4714,
-  "waste_area_world": 395.82,
-  "waste_area_cm2": 0.4398,
-  "num_cuts": 4,
-  "total_cut_length_world": 327.77,
-  "total_cut_length_cm": 10.9257,
-  "cuts": [
-    {
-      "cut_index": 0,
-      "length_world": 146.2928,
-      "length_cm": 4.8764,
-      "is_straight": false,
-      "num_vertices": 3,
-      "coordinates_world": [
-        [
-          432.116,
-          305.831
-        ],
-        [
-          437.002,
-          301.23
-        ],
-        [
-          436.043,
-          161.652
-        ]
-      ]
-    },
-    {
-      "cut_index": 1,
-      "length_world": 94.3759,
-      "length_cm": 3.1459,
-      "is_straight": false,
-      "num_vertices": 4,
-      "coordinates_world": [
-        [
-          418.6,
-          156.809
-        ],
-        [
-          426.464,
-          202.869
-        ],
-        [
-          426.464,
-          202.869
-        ],
-        [
-          414.26,
-          156.809
-        ]
-      ]
-    },
-    {
-      "cut_index": 2,
-      "length_world": 35.7057,
-      "length_cm": 1.1902,
-      "is_straight": false,
-      "num_vertices": 3,
-      "coordinates_world": [
-        [
-          396.084,
-          171.8
-        ],
-        [
-          403.63,
-          190.574
-        ],
-        [
-          397.265,
-          204.677
-        ]
-      ]
-    },
-    {
-      "cut_index": 3,
-      "length_world": 51.3951,
-      "length_cm": 1.7132,
-      "is_straight": false,
-      "num_vertices": 3,
-      "coordinates_world": [
-        [
-          377.763,
-          247.886
-        ],
-        [
-          373.77,
-          256.733
-        ],
-        [
-          332.958,
-          248.23
-        ]
-      ]
-    }
-  ]
+  "rotation_degrees": 168.0,
+  "position_dx": -270.597,
+  "position_dy": 26.773,
+  "covered_area_world": 10230.501,
+  "covered_area_cm2": 11.3672,
+  "waste_area_world": 0.0,
+  "waste_area_cm2": 0.0,
+  "num_cuts": 0,
+  "total_cut_length_world": 0,
+  "total_cut_length_cm": 0.0,
+  "cuts": []
 }

@@ -1,71 +1,59 @@
 {
   "piece_id": "scrap_batch_01_scrap_4",
-  "rotation_degrees": 135.0,
-  "position_dx": -63.256,
-  "position_dy": 132.426,
-  "covered_area_world": 1852.333,
-  "covered_area_cm2": 2.0581,
-  "waste_area_world": 4400.965,
-  "waste_area_cm2": 4.89,
+  "rotation_degrees": 150.0,
+  "position_dx": -22.552,
+  "position_dy": 221.231,
+  "covered_area_world": 5472.262,
+  "covered_area_cm2": 6.0803,
+  "waste_area_world": 1059.251,
+  "waste_area_cm2": 1.1769,
   "num_cuts": 2,
-  "total_cut_length_world": 238.848,
-  "total_cut_length_cm": 7.9616,
+  "total_cut_length_world": 180.149,
+  "total_cut_length_cm": 6.005,
   "cuts": [
     {
       "cut_index": 0,
-      "length_world": 47.2763,
-      "length_cm": 1.5759,
-      "is_straight": true,
-      "num_vertices": 2,
+      "length_world": 90.6423,
+      "length_cm": 3.0214,
+      "is_straight": false,
+      "num_vertices": 3,
       "coordinates_world": [
         [
-          282.597,
-          159.042
+          318.236,
+          273.562
         ],
         [
-          283.116,
-          206.315
+          364.439,
+          319.308
+        ],
+        [
+          389.899,
+          322.195
         ]
       ]
     },
     {
       "cut_index": 1,
-      "length_world": 191.5715,
-      "length_cm": 6.3857,
+      "length_world": 89.5069,
+      "length_cm": 2.9836,
       "is_straight": false,
-      "num_vertices": 8,
+      "num_vertices": 4,
       "coordinates_world": [
         [
-          314.882,
-          227.909
+          408.503,
+          299.244
         ],
         [
-          307.249,
-          186.247
+          386.778,
+          249.427
         ],
         [
-          322.601,
-          153.838
+          367.876,
+          244.272
         ],
         [
-          304.264,
-          156.397
-        ],
-        [
-          297.441,
-          192.644
-        ],
-        [
-          297.441,
-          192.644
-        ],
-        [
-          301.706,
-          150.0
-        ],
-        [
-          286.665,
-          151.337
+          377.75,
+          232.238
         ]
       ]
     }

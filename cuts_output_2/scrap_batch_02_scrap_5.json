@@ -1,8 +1,8 @@
 {
   "piece_id": "scrap_batch_02_scrap_5",
-  "rotation_degrees": 338.2,
-  "position_dx": 54.066,
-  "position_dy": 15.119,
+  "rotation_degrees": 180.0,
+  "position_dx": 95.713,
+  "position_dy": 264.091,
   "covered_area_world": 16104.467,
   "covered_area_cm2": 17.8939,
   "waste_area_world": 0.0,

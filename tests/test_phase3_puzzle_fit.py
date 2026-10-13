@@ -1,7 +1,7 @@
 from shapely.geometry import Polygon
 
 from geometry_utils import _as_valid
-from models import EnvironmentBounds, InventoryPiece
+from models import EnvironmentBounds, InventoryPiece, Layout, PlacedPiece
 from phase3_layout import GreedyPlacementEngine
 
 
@@ -112,6 +112,30 @@ def test_complete_fit_cut_pieces_are_disjoint_and_inside_target():
             assert first.transformed_polygon.intersection(second.transformed_polygon).area <= 1e-6
 
 
+def test_near_fit_final_cleanup_rejects_overlapping_raw_scraps():
+    """Near-fit source scraps must not overlap even outside the kept target area."""
+    target = _as_valid(Polygon([(0, 0), (100, 0), (100, 100), (0, 100)]))
+    first_source = _as_valid(Polygon([(0, 0), (70, 0), (70, 70), (0, 70)]))
+    second_source = _as_valid(Polygon([(40, 0), (110, 0), (110, 70), (40, 70)]))
+    first = PlacedPiece(
+        InventoryPiece("first", first_source), (0, 0), 0,
+        first_source, _as_valid(Polygon([(0, 0), (40, 0), (40, 70), (0, 70)])), None,
+    )
+    second = PlacedPiece(
+        InventoryPiece("second", second_source), (0, 0), 0,
+        second_source, _as_valid(Polygon([(40, 0), (100, 0), (100, 70), (40, 70)])), None,
+    )
+    engine = GreedyPlacementEngine(
+        inventory=[first.piece, second.piece], target_polygon=target,
+        bounds=EnvironmentBounds(width=150, height=150),
+        placement_mode="cut_near_fit",
+    )
+    cleaned = engine._enforce_no_overlap(Layout(
+        placed_pieces=[first, second], target_polygon=target, remaining_target=target,
+    ))
+    assert len(cleaned.placed_pieces) == 1
+
+
 def test_complete_fit_places_corner_scraps_without_cutting():
     target = _as_valid(Polygon([(0, 0), (100, 0), (100, 100), (0, 100)]))
     pieces = [
@@ -137,7 +161,7 @@ def test_complete_fit_places_corner_scraps_without_cutting():
     assert layout.total_waste_area == 0
     for i, first in enumerate(layout.placed_pieces):
         assert target.covers(first.transformed_polygon)
-        assert first.transformed_polygon.area == first.piece.area
+        assert abs(first.transformed_polygon.area - first.piece.area) <= 1e-6
         for second in layout.placed_pieces[i + 1:]:
             assert first.transformed_polygon.intersection(second.transformed_polygon).area <= 1e-6
 
