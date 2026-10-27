@@ -1,14 +1,44 @@
 {
   "piece_id": "scrap_batch_02_scrap_6",
-  "rotation_degrees": 45.0,
-  "position_dx": -188.237,
-  "position_dy": 213.342,
-  "covered_area_world": 8599.116,
-  "covered_area_cm2": 9.5546,
-  "waste_area_world": 0.0,
-  "waste_area_cm2": 0.0,
-  "num_cuts": 0,
-  "total_cut_length_world": 0,
-  "total_cut_length_cm": 0.0,
-  "cuts": []
+  "rotation_degrees": 225,
+  "position_dx": -267.608,
+  "position_dy": 297.54,
+  "covered_area_world": 2070.49,
+  "covered_area_cm2": 2.3005,
+  "waste_area_world": 6528.625,
+  "waste_area_cm2": 7.254,
+  "num_cuts": 1,
+  "total_cut_length_world": 123.321,
+  "total_cut_length_cm": 4.1107,
+  "cuts": [
+    {
+      "cut_index": 0,
+      "length_world": 123.3215,
+      "length_cm": 4.1107,
+      "is_straight": false,
+      "num_vertices": 5,
+      "coordinates_world": [
+        [
+          238.876,
+          289.493
+        ],
+        [
+          221.287,
+          310.396
+        ],
+        [
+          249.505,
+          350.0
+        ],
+        [
+          287.129,
+          348.515
+        ],
+        [
+          288.83,
+          338.943
+        ]
+      ]
+    }
+  ]
 }

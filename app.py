@@ -1,6 +1,8 @@
 import os
 import sys
 import tempfile
+import hashlib
+from io import BytesIO
 import importlib.util
 import textwrap
 from pathlib import Path
@@ -32,8 +34,8 @@ from phase1_vision import (
     ContourExtractor,
     ImageSilhouetteExtractor,
     SDXLTurboGenerator,
-    SilhouetteGenerator
 )
+from online_image_gen import FluxOnlineGenerator, FluxOnlineError
 from phase2_multiscale import MultiScaleOptimizer
 from phase4_fitness import (
     BestLayoutSelector,
@@ -149,9 +151,6 @@ def _load_turbo_pipeline(steps: int):
     gen = SDXLTurboGenerator(output_size=(512, 512), num_inference_steps=steps)
     gen._ensure_pipeline()
     return gen
-@st.cache_resource(show_spinner="Loading SDXL (full) model…")
-def _load_sdxl_pipeline():
-    return SilhouetteGenerator(output_size=(512, 512))
 # ---------------------------------------------------------------------------
 st.set_page_config(page_title="Generative Design 2D", layout="wide", page_icon="🏠")
 # ---------------------------------------------------------------------------
@@ -711,6 +710,159 @@ if "pending_generation_prompt" in st.session_state:
     )
     del st.session_state.pending_generation_prompt
 # ---------------------------------------------------------------------------
+# Optional scrap-shape selection (UI filter only; placement algorithms unchanged)
+# ---------------------------------------------------------------------------
+def _scrap_preview_png(piece):
+    """Render only the scrap outline for the optional selection UI."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from shapely.geometry import Polygon, MultiPolygon, GeometryCollection
+
+        poly = piece.polygon
+        fig, ax = plt.subplots(figsize=(1.6, 1.2), dpi=100)
+        ax.set_aspect("equal")
+        ax.axis("off")
+        ax.set_facecolor("white")
+
+        def draw_geom(geom):
+            if geom is None or geom.is_empty:
+                return
+            if isinstance(geom, Polygon):
+                x, y = geom.exterior.xy
+                ax.fill(x, y, color="#b8d9ef", alpha=1.0)
+                ax.plot(x, y, color="#356b8c", linewidth=1.2)
+                for ring in geom.interiors:
+                    hx, hy = ring.xy
+                    ax.fill(hx, hy, color="white")
+                    ax.plot(hx, hy, color="#356b8c", linewidth=0.8)
+            elif isinstance(geom, (MultiPolygon, GeometryCollection)):
+                for child in geom.geoms:
+                    draw_geom(child)
+
+        draw_geom(poly)
+        ax.margins(0.12)
+        buffer = BytesIO()
+        fig.savefig(buffer, format="png", bbox_inches="tight", pad_inches=0.04,
+                    facecolor="white")
+        plt.close(fig)
+        return buffer.getvalue()
+    except Exception:
+        return None
+
+
+def _load_selection_inventory(source):
+    """Load the same inventory type used by the pipeline, for shape previews."""
+    try:
+        if source == "ScrapWMS database":
+            return load_wms_inventory_pieces()
+        return load_inventory_from_sqlite(
+            BASE_DIR / "scrap_inventory.db", bounds=BOUNDS
+        ) or build_inventory()
+    except Exception as exc:
+        st.warning(f"Could not load scrap shapes for selection: {exc}")
+        return []
+
+
+def _scrap_shape_name(piece):
+    """Return a human-readable geometric name without exposing inventory IDs."""
+    from shapely.geometry import Polygon, MultiPolygon, GeometryCollection
+    import math
+
+    geom = piece.polygon
+    if geom is None or geom.is_empty:
+        return "Irregular"
+
+    # Frames are recognizable by their interior ring.
+    polygons = (
+        [geom] if isinstance(geom, Polygon)
+        else [g for g in getattr(geom, "geoms", []) if isinstance(g, Polygon)]
+    )
+    if not polygons:
+        return "Irregular"
+    poly = max(polygons, key=lambda g: g.area)
+    if len(poly.interiors) > 0:
+        return "Frame"
+
+    # Ignore the repeated closing coordinate when counting vertices.
+    coords = list(poly.exterior.coords)[:-1]
+    count = len(coords)
+    if count < 3:
+        return "Irregular"
+
+    # Circle-like scraps are usually stored as many short polygon edges.
+    circularity = (4.0 * math.pi * poly.area / (poly.length ** 2)) if poly.length else 0.0
+    if count >= 8 and circularity >= 0.78:
+        return "Circle"
+
+    # Compare the shape to its minimum rotated bounding rectangle.
+    try:
+        min_rect = poly.minimum_rotated_rectangle
+        rect_coords = list(min_rect.exterior.coords)[:-1]
+        if len(rect_coords) == 4:
+            sides = [
+                math.hypot(
+                    rect_coords[(i + 1) % 4][0] - rect_coords[i][0],
+                    rect_coords[(i + 1) % 4][1] - rect_coords[i][1],
+                )
+                for i in range(4)
+            ]
+            short_side = max(min(sides[0], sides[1]), 1e-9)
+            long_side = max(sides[0], sides[1])
+            rect_area = max(min_rect.area, 1e-9)
+            rectangularity = poly.area / rect_area
+            if rectangularity >= 0.94:
+                if abs(long_side - short_side) / long_side <= 0.08:
+                    return "Square"
+                return "Rectangle"
+    except Exception:
+        pass
+
+    # Triangle, pentagon, hexagon, etc. where the vertex count is meaningful.
+    if count == 3:
+        return "Triangle"
+    if count == 5:
+        return "Pentagon"
+    if count == 6:
+        return "Hexagon"
+    if count == 8:
+        return "Octagon"
+    return "Irregular"
+
+
+def _render_scrap_selection(source):
+    """Show scrap previews with checkboxes; no selection means all scraps."""
+    preview_inventory = _load_selection_inventory(source)
+    selected_ids = []
+    if not preview_inventory:
+        st.caption("No scrap shapes are available to preview.")
+        return selected_ids
+
+    st.markdown("**Optional scrap selection**")
+    st.caption(
+        "Select one or more shapes to use only those scraps. "
+        "Leave all unchecked to use the full inventory."
+    )
+    # Each scrap row contains only the shape preview and its checkbox.
+    for index, piece in enumerate(preview_inventory):
+        key_hash = hashlib.sha1(str(piece.piece_id).encode("utf-8")).hexdigest()[:12]
+        checkbox_key = f"scrap_shape_selected_{source}_{key_hash}"
+        preview_col, check_col = st.columns(
+            [1.0, 0.8], vertical_alignment="center"
+        )
+        preview = _scrap_preview_png(piece)
+        with preview_col:
+            if preview:
+                # Keep the sidebar thumbnails compact, as in the original UI.
+                st.image(preview, width=65)
+        with check_col:
+            if st.checkbox("", key=checkbox_key, help="Select this scrap piece"):
+                selected_ids.append(piece.piece_id)
+    return selected_ids
+
+
+# ---------------------------------------------------------------------------
 # Sidebar
 # ---------------------------------------------------------------------------
 with st.sidebar:
@@ -720,6 +872,9 @@ with st.sidebar:
         ["SQLite inventory", "ScrapWMS database"],
         index=0,
     )
+    selected_scrap_ids = _render_scrap_selection(inventory_source)
+    # Empty selection deliberately means no filtering (existing workflow).
+    st.session_state["selected_scrap_ids"] = selected_scrap_ids
     scrapwms_image = None
     scrapwms_batch_number = None
     process_scrapwms_btn = False
@@ -760,18 +915,18 @@ with st.sidebar:
     # The end user explicitly chooses the backend.
     # There is no automatic switching between Online and Offline modes.
     # -------------------------------------------------------------------
-    ai_generation_choice = st.radio(
-        "AI Generation",
+    ai_conversation_choice = st.radio(
+        "AI conversation modes",
         [
-            "Online Generation (Nemotron)",
-            "Offline Generation (LiteRT-LM)",
+            "Online Conversation",
+            "Offline Conversation",
         ],
         index=0,
-        key="ai_generation_choice",
+        key="ai_conversation_choice",
     )
-    ai_generation_backend = (
+    ai_conversation_backend = (
         "online"
-        if ai_generation_choice == "Online Generation (Nemotron)"
+        if ai_conversation_choice == "Online Conversation"
         else "offline"
     )
     # -------------------------------------------------------------------
@@ -780,7 +935,7 @@ with st.sidebar:
     # optimization, scale, speed, and output settings remain unchanged.
     # -------------------------------------------------------------------
     placement_mode_label = st.radio(
-        "Scrap placement mode",
+        "Scrap placement modes",
         [
             "Cut to geometry — large pieces",
             "Cut to geometry — near fitting",
@@ -794,11 +949,12 @@ with st.sidebar:
         "Cut to geometry — near fitting": "cut_near_fit",
         "Completely fit to boundary": "fit_boundary",
     }[placement_mode_label]
-    mode = st.radio("Input mode",
-                    ["Existing image", "SDXL-Turbo", "SDXL (full)"],)
+    mode = st.radio("Input modes",
+                    ["Existing image", "SDXL-Turbo"],)
     uploaded_file = None
     steps = 2
     prompt = ""
+    image_backend = "offline"
     if mode == "Existing image":
         uploaded_file = st.file_uploader(
             "Upload image",
@@ -809,27 +965,48 @@ with st.sidebar:
             placeholder="Example: car, bicycle, chair, house..."
         )
     elif mode == "SDXL-Turbo":
+        # Image generation backend.  Offline = the local SDXL-Turbo model
+        # (unchanged).  Online = FLUX on Cloudflare Workers AI.
+        image_backend_label = st.radio(
+            "Image generation",
+            ["Online Generation", "Offline Generation"],
+            index=1,
+            key="image_generation_backend",
+        )
+        image_backend = (
+            "online" if image_backend_label.startswith("Online") else "offline"
+        )
         prompt = st.text_input(
             "Text prompt",
             key="generation_text_prompt",
             placeholder="The AI-generated prompt will appear here..."
         )
-        steps = st.slider(
-            "Inference steps",
-            1,
-            4,
-            2
-        )
-    elif mode == "SDXL (full)":
-        prompt = st.text_input(
-            "Text prompt",
-            key="generation_text_prompt",
-            placeholder="The AI-generated prompt will appear here..."
-        )  
+        if image_backend == "offline":
+            steps = st.slider(
+                "Inference steps",
+                1,
+                4,
+                2
+            )
+        else:
+            st.caption(
+                "Runs FLUX on Cloudflare. No GPU or model download needed; "
+                "internet required."
+            )
     st.divider()
     st.subheader("Scale sweep")
     scale_min = st.slider("Min scale", 0.3, 0.9, 0.4, 0.1)
-    scale_max = st.slider("Max scale", 0.5, 1.0, 0.6, 0.1)
+    # Keep the Max scale slider visible in every mode. Reset its default only
+    # when the placement mode changes: Complete Fit starts at 100%, while the
+    # other modes retain their original 60% default.
+    if st.session_state.get("_scale_slider_placement_mode") != placement_mode:
+        st.session_state["max_scale_slider"] = (
+            1.0 if placement_mode == "fit_boundary" else 0.6
+        )
+        st.session_state["_scale_slider_placement_mode"] = placement_mode
+    scale_max = st.slider(
+        "Max scale", 0.5, 1.0, step=0.1, key="max_scale_slider"
+    )
     scale_step = st.select_slider(
         "Step", options=[0.05, 0.10, 0.20], value=0.10
     )
@@ -904,7 +1081,7 @@ if user_message:
     try:
         ai_reply = chat_with_ai(
             st.session_state.chat_messages,
-            backend=ai_generation_backend,
+            backend=ai_conversation_backend,
         )
         if ai_reply.startswith("FINAL_PROMPT:"):
             final_prompt = ai_reply.replace(
@@ -964,6 +1141,25 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
             )
         finally:
             os.unlink(img_path)
+    elif mode == "SDXL-Turbo" and image_backend == "online":
+        # Online generation: FLUX on Cloudflare.  Produces the same files
+        # (generated_raw_N.png, silhouette_N.png) and the same kind of
+        # silhouette masks as the offline path below.
+        status.write("Phase 1 — generating images online (FLUX)…")
+        try:
+            silhouettes = FluxOnlineGenerator(output_size=(512, 512)).generate(
+                prompt=prompt,
+                output_path=str(BASE_DIR / "silhouette"),
+                raw_output_path=str(BASE_DIR / "generated_raw")
+            )
+        except FluxOnlineError as exc:
+            status.update(label="Online image generation failed", state="error")
+            st.error(
+                f"Online generation failed: {exc}\n\n"
+                "Check your internet connection and .env keys, "
+                "or switch to Offline (SDXL-Turbo)."
+            )
+            return None
     elif mode == "SDXL-Turbo":
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -981,22 +1177,6 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
                     prompt=prompt,
                     output_path=str(BASE_DIR / "silhouette"),
                     raw_output_path=str(BASE_DIR / "generated_raw")
-                )
-    else:
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        gen = _load_sdxl_pipeline()
-        with torch.inference_mode():
-            if torch.cuda.is_available():
-                with torch.autocast(device_type="cuda", dtype=torch.float16):
-                    silhouettes = gen.generate(
-                        prompt=prompt,
-                        output_path=str(BASE_DIR / "silhouette")
-                    )
-            else:
-                silhouettes = gen.generate(
-                    prompt=prompt,
-                    output_path=str(BASE_DIR / "silhouette")
                 )
     if mode == "Existing image":
         silhouettes = [silhouette]
@@ -1023,6 +1203,21 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
                 BASE_DIR / "scrap_inventory.db",
                 bounds=BOUNDS,
             ) or build_inventory()
+
+        # Apply the optional UI selection before Phase 2/3.  With no selected
+        # shapes, preserve the original full-inventory workflow exactly.
+        selected_ids = set(st.session_state.get("selected_scrap_ids", []))
+        if selected_ids:
+            inventory = [
+                piece for piece in inventory if piece.piece_id in selected_ids
+            ]
+            if not inventory:
+                st.error(
+                    "The selected scrap shapes are not available in the current "
+                    "inventory. Please select the shapes again."
+                )
+                return None
+
         optimizer = MultiScaleOptimizer(
             inventory=inventory,
             bounds=BOUNDS,
@@ -1117,7 +1312,7 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
 # ---------------------------------------------------------------------------
 if run_btn:
     generation_prompt = prompt
-    if mode in ["SDXL-Turbo", "SDXL (full)"]:
+    if mode == "SDXL-Turbo":
         if not generation_prompt.strip():
             st.error(
                 "Please complete the AI design conversation "

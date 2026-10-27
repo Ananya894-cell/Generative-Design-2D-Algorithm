@@ -26,6 +26,26 @@ CHANGES vs. previous version
   not a free improvement, so if you need the fine detail preserved for other
   reasons, pass a lower epsilon_factor explicitly when constructing
   ContourExtractor instead of relying on the new default.
+
+* SILHOUETTE QUALITY (generated images):
+  - The text templates of SDXLTurboGenerator / SilhouetteGenerator now ask for
+    the subject ALONE (complete, full body, wide empty margin, seamless white
+    backdrop, nothing else in the picture), so the generator does not add
+    branches, leaves or other props and does not crop the tail/feet.
+  - New helper `assess_plain_background_subject()` checks whether a generated
+    picture is a clean "subject on a plain light background" image (nothing
+    touching the picture edge, no extra objects around the subject).  The
+    online generator uses it to re-generate unusable candidates.
+  - `ImageSilhouetteExtractor(generated_image=True)` (used only by the
+    generators, never for uploaded photos) completes the background-removal
+    mask with the plain-background colour mask when -- and only when -- the
+    picture is clean.  This recovers parts that rembg drops (tail tips, feet,
+    thin feathers) without ever adding foliage/props, because a picture with
+    extra objects is left exactly as rembg produced it.
+  - `ContourExtractor` now bridges tiny gaps (`bridge_gap_px`, default 6) so a
+    subject whose parts are separated by a hairline gap is traced as ONE
+    outline instead of keeping only its largest piece.  Set it to 0 to get the
+    previous behaviour exactly.
 """
 
 from __future__ import annotations
@@ -44,6 +64,102 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
+# Helper — is a generated picture a clean "subject on a plain background"?
+# ---------------------------------------------------------------------------
+
+# Max per-channel colour distance from the backdrop colour that still counts
+# as "background" (the backdrop of generated pictures is white/near-white).
+PLAIN_BG_TOLERANCE = 24
+
+
+def assess_plain_background_subject(
+    img_bgr: np.ndarray,
+    bg_tol: int = PLAIN_BG_TOLERANCE,
+    ring_px: int = 4,
+) -> dict:
+    """
+    Check whether *img_bgr* is a clean picture of ONE subject on a plain,
+    light background -- the kind of picture that gives a reliable silhouette.
+
+    A picture is rejected when
+      * the backdrop is not a plain light colour,
+      * something touches the picture edge (cropped tail/feet, foliage ...),
+      * the subject is far too small or far too large,
+      * extra objects (leaves, branches, props) sit around the subject.
+
+    Returns a dict with
+      ok       : bool
+      score    : float 0..1 (higher = cleaner; used to rank rejected pictures)
+      reason   : str (why it was rejected, "" when ok)
+      fg_mask  : uint8 H x W (255 = everything that is not backdrop, with
+                 enclosed light areas such as a white face patch kept as
+                 foreground) or None when the backdrop is not plain.
+    """
+    result = {"ok": False, "score": 0.0, "reason": "", "fg_mask": None}
+
+    h, w = img_bgr.shape[:2]
+    r = max(1, int(ring_px))
+
+    ring = np.concatenate(
+        [
+            img_bgr[:r].reshape(-1, 3),
+            img_bgr[-r:].reshape(-1, 3),
+            img_bgr[:, :r].reshape(-1, 3),
+            img_bgr[:, -r:].reshape(-1, 3),
+        ]
+    ).astype(np.int16)
+
+    bg = np.median(ring, axis=0)
+    if bg.min() < 200:
+        result["reason"] = "background is not a plain light colour"
+        return result
+
+    # Share of the picture-edge pixels that are NOT backdrop.
+    contamination = float((np.abs(ring - bg).max(axis=1) > bg_tol).mean())
+
+    diff = np.abs(img_bgr.astype(np.int16) - bg.astype(np.int16)).max(axis=2)
+    bg_like = (diff <= bg_tol).astype(np.uint8)
+
+    # Backdrop = background-coloured regions connected to the picture border.
+    _, labels = cv2.connectedComponents(bg_like, connectivity=4)
+    edge_labels = np.unique(
+        np.concatenate(
+            [labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1]]
+        )
+    )
+    edge_labels = edge_labels[edge_labels != 0]
+    outside = np.isin(labels, edge_labels)
+    fg_mask = (~outside).astype(np.uint8) * 255
+    result["fg_mask"] = fg_mask
+
+    fg_ratio = cv2.countNonZero(fg_mask) / float(h * w)
+
+    # How much of the foreground is ONE connected subject?
+    n, _, stats, _ = cv2.connectedComponentsWithStats(fg_mask, connectivity=8)
+    areas = stats[1:, cv2.CC_STAT_AREA] if n > 1 else np.array([], dtype=int)
+    areas = areas[areas >= 0.001 * h * w]
+    main_share = float(areas.max() / areas.sum()) if areas.size else 0.0
+
+    reasons = []
+    if contamination > 0.01:
+        reasons.append("something touches the picture edge")
+    if fg_ratio < 0.02 or fg_ratio > 0.60:
+        reasons.append("subject is too small or too large")
+    if main_share < 0.95:
+        reasons.append("extra objects around the subject")
+
+    score = (
+        (1.0 - min(1.0, contamination * 10.0))
+        * main_share
+        * (1.0 if 0.02 <= fg_ratio <= 0.60 else 0.5)
+    )
+    result["score"] = float(max(0.0, min(1.0, score)))
+    result["ok"] = not reasons
+    result["reason"] = "; ".join(reasons)
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Step 1 — Image generation
 # ---------------------------------------------------------------------------
 
@@ -57,9 +173,11 @@ class SilhouetteGenerator:
 
     SILHOUETTE_POSITIVE = (
         "A single {subject}, entire object fully visible, "
+        "complete full-body view with every part inside the frame, "
         "centered in the image, complete object inside the frame, "
-        "side view, isolated object, simple plain white background, "
-        "large empty space around the object, realistic product photography, "
+        "side view, isolated object, seamless plain white background, "
+        "large empty space around the object, nothing else in the picture, "
+        "realistic product photography, "
         "clear object boundary, no other objects"
     )
 
@@ -68,6 +186,8 @@ class SilhouetteGenerator:
         "contact sheet, collage, grid, concept sheet, multiple views, "
         "cropped, cut off, out of frame, close-up, "
         "busy background, clutter, people, "
+        "branches, leaves, foliage, plants, trees, grass, ground, props, "
+        "shadow, reflection, "
         "text, watermark, logo, blurry, distorted"
     )
 
@@ -186,7 +306,8 @@ class SilhouetteGenerator:
                 pil_img.save(tmp_path)
 
                 extractor = ImageSilhouetteExtractor(
-                    output_size=self.output_size
+                    output_size=self.output_size,
+                    generated_image=True,
                 )
 
                 mask = extractor.extract_from_image(
@@ -218,12 +339,18 @@ class SDXLTurboGenerator:
     to enable negative prompt support while staying fast.
     """
 
+    # NOTE: written positively on purpose.  At guidance_scale <= 1 the
+    # diffusers pipeline normally does not apply the negative prompt, so the
+    # picture is steered by what the PROMPT asks for.
     SILHOUETTE_TEMPLATE = (
         "A single {subject}, entire object fully visible from edge to edge, "
+        "complete full-body view with every part inside the frame "
+        "(whole tail, legs and feet included), "
         "centered in the middle of the image, object completely inside the frame, "
-        "large margin and empty space around the object, "
-        "isolated object, simple plain white background, "
-        "no other objects, realistic product photography, "
+        "large margin and empty space around the object on all four sides, "
+        "isolated cut-out on a seamless plain white studio background, "
+        "nothing else in the picture, "
+        "no other objects, realistic product photography, evenly lit, "
         "clear complete silhouette, sharp edges"
     )
 
@@ -231,6 +358,8 @@ class SDXLTurboGenerator:
         "cropped, cut off, out of frame, partially visible, "
         "close-up, zoomed in, multiple objects, duplicate object, "
         "busy background, cluttered background, people, text, watermark, "
+        "branches, leaves, foliage, plants, trees, grass, ground, props, "
+        "shadow, reflection, "
         "blurry, distorted, malformed"
     )
 
@@ -276,7 +405,8 @@ class SDXLTurboGenerator:
                 pil_img.save(tmp_path)
 
                 extractor = ImageSilhouetteExtractor(
-                    output_size=self.output_size
+                    output_size=self.output_size,
+                    generated_image=True,
         )
 
                 mask = extractor.extract_from_image(
@@ -377,15 +507,22 @@ class ImageSilhouetteExtractor:
     output_size : (width, height) — target resolution for resize.
     min_hole_area : minimum pixel area for a region to be kept as an internal hole
                     rather than filled in as noise.
+    generated_image : True only for pictures made by the image generators
+                    (plain light backdrop).  The background-removal mask is then
+                    completed with the plain-background colour mask when the
+                    picture is clean.  Uploaded photos keep the default False
+                    and are processed exactly as before.
     """
 
     def __init__(
         self,
         output_size: Tuple[int, int] = (512, 512),
         min_hole_area: int = 200,
+        generated_image: bool = False,
     ):
         self.output_size = output_size
         self.min_hole_area = min_hole_area
+        self.generated_image = generated_image
 
     # ------------------------------------------------------------------
     def extract_from_image(
@@ -421,6 +558,11 @@ class ImageSilhouetteExtractor:
         # ── 1. Background removal → alpha mask (255=fg, 0=bg) ────────
         alpha = self._remove_background(img_bgr, prompt=prompt)
 
+        # ── 1b. Generated pictures only: complete the mask when the ──
+        #        picture is a clean subject on a plain backdrop.
+        if self.generated_image:
+            alpha = self._complete_with_plain_background(img_bgr, alpha)
+
         # ── 2. Preserve internal holes ────────────────────────────────
         alpha = self._preserve_holes(alpha)
 
@@ -434,6 +576,56 @@ class ImageSilhouetteExtractor:
         # ── 5. Convert to pipeline convention (0=fg, 255=bg) ─────────
         binary_mask = cv2.bitwise_not(alpha)
         return binary_mask
+
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _complete_with_plain_background(
+        img_bgr: np.ndarray,
+        alpha: np.ndarray,
+    ) -> np.ndarray:
+        """
+        Add to *alpha* every part of the subject that rembg/GrabCut missed
+        (tail tips, feet, thin feathers) using the plain-background colour mask.
+
+        Safety rule: this only happens when the picture is CLEAN (one subject,
+        nothing touching the edge, no extra objects).  In any other picture the
+        colour mask would also contain foliage/props, so the original mask is
+        returned untouched.
+        """
+        info = assess_plain_background_subject(img_bgr)
+        if not info["ok"] or info["fg_mask"] is None:
+            logger.info(
+                "Mask completion skipped (%s).",
+                info["reason"] or "picture is not clean",
+            )
+            return alpha
+
+        color_mask = info["fg_mask"]
+
+        if cv2.countNonZero(alpha) == 0:
+            union = color_mask.copy()
+        else:
+            union = cv2.bitwise_or(alpha, color_mask)
+
+            # Keep only parts that belong to the detected subject.
+            n, labels = cv2.connectedComponents(union, connectivity=8)
+            guide = cv2.dilate(
+                alpha,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+            )
+            touching = np.unique(labels[guide > 0])
+            touching = touching[touching != 0]
+            union = np.where(np.isin(labels, touching), 255, 0).astype(np.uint8)
+
+        # Close hairline gaps so the subject stays one piece.
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        union = cv2.morphologyEx(union, cv2.MORPH_CLOSE, k)
+
+        logger.info(
+            "Mask completed from plain background: %d -> %d px.",
+            cv2.countNonZero(alpha), cv2.countNonZero(union),
+        )
+        return union
 
     # ------------------------------------------------------------------
     @staticmethod
@@ -793,6 +985,11 @@ class ContourExtractor:
         Guards against noise / JPEG artefacts.
     morph_close_px : int
         Morphological closing kernel radius to fill tiny holes before contouring.
+    bridge_gap_px : int
+        Closing radius used to join parts of the subject that are separated by
+        a hairline gap (e.g. a tail or foot split off by the segmentation), so
+        they are traced as ONE outline instead of only the largest piece being
+        kept.  0 disables bridging (previous behaviour).
     """
 
     def __init__(
@@ -800,10 +997,12 @@ class ContourExtractor:
         epsilon_factor: float = 0.025,
         min_area_ratio: float = 0.015,
         morph_close_px: int = 2,
+        bridge_gap_px: int = 6,
     ):
         self.epsilon_factor = epsilon_factor
         self.min_area_ratio = min_area_ratio
         self.morph_close_px = morph_close_px
+        self.bridge_gap_px = bridge_gap_px
 
     # ------------------------------------------------------------------
     def extract(
@@ -837,6 +1036,14 @@ class ContourExtractor:
                 (self.morph_close_px * 2 + 1, self.morph_close_px * 2 + 1),
             )
             fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, k)
+
+        # ── 2b. Bridge hairline gaps between parts of the subject ─────
+        if self.bridge_gap_px > 0:
+            kb = cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE,
+                (self.bridge_gap_px * 2 + 1, self.bridge_gap_px * 2 + 1),
+            )
+            fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, kb)
 
         # ── 3. Find outer contours ────────────────────────────────────
         contours, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)

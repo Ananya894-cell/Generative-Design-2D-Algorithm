@@ -1,55 +1,76 @@
 {
   "piece_id": "scrap_database_scrap_1",
-  "rotation_degrees": 0,
-  "position_dx": -194.612,
-  "position_dy": 183.035,
-  "covered_area_world": 7901.011,
-  "covered_area_cm2": 8.7789,
-  "waste_area_world": 1039.927,
-  "waste_area_cm2": 1.1555,
-  "num_cuts": 2,
-  "total_cut_length_world": 200.194,
-  "total_cut_length_cm": 6.6731,
+  "rotation_degrees": 45,
+  "position_dx": -233.213,
+  "position_dy": 188.284,
+  "covered_area_world": 8724.079,
+  "covered_area_cm2": 9.6934,
+  "waste_area_world": 891.655,
+  "waste_area_cm2": 0.9907,
+  "num_cuts": 3,
+  "total_cut_length_world": 135.359,
+  "total_cut_length_cm": 4.512,
   "cuts": [
     {
       "cut_index": 0,
-      "length_world": 105.8078,
-      "length_cm": 3.5269,
+      "length_world": 63.1496,
+      "length_cm": 2.105,
       "is_straight": false,
       "num_vertices": 3,
       "coordinates_world": [
         [
-          336.269,
-          289.078
+          233.079,
+          289.306
         ],
         [
-          336.768,
-          245.449
+          290.945,
+          274.409
         ],
         [
-          337.478,
-          183.277
+          292.306,
+          277.522
         ]
       ]
     },
     {
       "cut_index": 1,
-      "length_world": 94.3866,
-      "length_cm": 3.1462,
+      "length_world": 48.3514,
+      "length_cm": 1.6117,
       "is_straight": false,
       "num_vertices": 3,
       "coordinates_world": [
         [
-          262.194,
-          185.038
+          294.708,
+          201.222
         ],
         [
-          262.133,
-          205.842
+          288.583,
+          205.906
         ],
         [
-          261.916,
-          279.425
+          264.961,
+          172.835
+        ]
+      ]
+    },
+    {
+      "cut_index": 2,
+      "length_world": 23.8584,
+      "length_cm": 0.7953,
+      "is_straight": false,
+      "num_vertices": 3,
+      "coordinates_world": [
+        [
+          218.503,
+          206.53
+        ],
+        [
+          213.78,
+          217.717
+        ],
+        [
+          205.077,
+          225.56
         ]
       ]
     }
