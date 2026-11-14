@@ -6,6 +6,11 @@ from io import BytesIO
 import importlib.util
 import textwrap
 from pathlib import Path
+import sqlite3
+import json
+import re
+import uuid
+from datetime import datetime, timezone
 import torch
 import numpy as np
 # Disable matplotlib hatching patterns globally to remove striped intersection lines
@@ -25,7 +30,6 @@ os.chdir(BASE_DIR)
 import streamlit as st
 from geometry_utils import normalize_polygon
 from main import (
-    build_inventory, load_inventory_from_folder,
     plot_score_curve, save_per_piece_cuts, visualize, visualize_all,
 )
 from sqlite_inventory_loader import load_inventory_from_sqlite
@@ -282,6 +286,1024 @@ LAYOUT_KWARGS = {
     "min_remaining_area": 2.0,
 }
 FULL_PUZZLE_COVERAGE = 0.999
+
+# ---------------------------------------------------------------------------
+# Persistent generation-results database (separate from scrap_inventory.db)
+# ---------------------------------------------------------------------------
+RESULTS_DB = BASE_DIR / "generative_design_results_new.db"
+
+
+def _target_name_from_prompt(prompt):
+    """Return a short object name for UI/database labels, never the full prompt."""
+    value = " ".join(str(prompt or "").strip().split()).lower()
+    known = [
+        (r"\bbison\b", "Bison"),
+        (r"\b(wolf|wolves)\b", "Wolf"),
+        (r"\b(cottage|house|home|bungalow|cabin)\b", "House"),
+        (r"\bbuffalo(?:es)?\b", "Buffalo"),
+        (r"\b(highland cow|holstein cow|cow|cattle)\b", "Cow"),
+        (r"\brabbit\b", "Rabbit"),
+        (r"\bbutterfly\b", "Butterfly"),
+        (r"\bhorse\b", "Horse"),
+        (r"\bsheep\b", "Sheep"),
+        (r"\b(mountain goat|goat)\b", "Goat"),
+        (r"\bfox\b", "Fox"),
+        (r"\bdeer\b", "Deer"),
+        (r"\belephant\b", "Elephant"),
+        (r"\b(cat|kitten)\b", "Cat"),
+        (r"\b(dog|puppy)\b", "Dog"),
+        (r"\btree\b", "Tree"),
+        (r"\b(car|vehicle)\b", "Car"),
+        (r"\b(bird|eagle|owl|parrot)\b", "Bird"),
+        (r"\bfish\b", "Fish"),
+        (r"\bchair\b", "Chair"),
+        (r"\btable\b", "Table"),
+    ]
+    for pattern, label in known:
+        if re.search(pattern, value):
+            return label
+    # Fallback: use a short first phrase rather than exposing the full prompt.
+    value = re.sub(r"^(a|an|the)\s+", "", value)
+    value = re.sub(r"^(photorealistic|realistic|3d|3-d)\s+", "", value)
+    first = re.split(r"[,.;:]", value, maxsplit=1)[0].strip()
+    words = first.split()
+    return " ".join(words[:3]).title() if words else "Target"
+
+def _results_connection():
+    conn = sqlite3.connect(str(RESULTS_DB), timeout=30)
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    return conn
+
+def _save_preferred_candidate(run_id, candidate_index):
+    """Save the user's preferred candidate for one generation run."""
+    if not run_id or candidate_index is None:
+        return
+    preference_key = f"preferred_candidate:{run_id}"
+    with _results_connection() as conn:
+        conn.execute(
+            """INSERT INTO gd_generation_preferences
+               (preference_key, run_id, candidate_index, updated_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(preference_key) DO UPDATE SET
+                   run_id=excluded.run_id,
+                   candidate_index=excluded.candidate_index,
+                   updated_at=excluded.updated_at""",
+            (preference_key, str(run_id), int(candidate_index), _utc_now()),
+        )
+
+
+def _get_preferred_candidate(run_id):
+    """Return the user's selected candidate index for a run, if one exists."""
+    if not run_id:
+        return None
+    try:
+        with _results_connection() as conn:
+            row = conn.execute(
+                """SELECT candidate_index FROM gd_generation_preferences
+                   WHERE preference_key=? AND run_id=?""",
+                (f"preferred_candidate:{run_id}", str(run_id)),
+            ).fetchone()
+        return int(row[0]) if row else None
+    except sqlite3.Error as exc:
+        print(f"Could not read preferred candidate: {exc}")
+        return None
+
+
+def _init_results_db():
+    """Create result tables if needed; never drop or overwrite historical rows."""
+    with _results_connection() as conn:
+        conn.executescript("""
+        CREATE TABLE IF NOT EXISTS gd_generation_runs (
+            run_id TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            finished_at TEXT,
+            placement_mode TEXT NOT NULL,
+            placement_mode_label TEXT NOT NULL,
+            target_name TEXT,
+            prompt TEXT,
+            input_mode TEXT,
+            image_backend TEXT,
+            inventory_source TEXT,
+            scale_min REAL,
+            scale_max REAL,
+            scale_step REAL,
+            status TEXT NOT NULL DEFAULT 'running',
+            error TEXT
+        );
+        CREATE TABLE IF NOT EXISTS gd_generation_targets (
+            target_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL REFERENCES gd_generation_runs(run_id),
+            candidate_index INTEGER NOT NULL,
+            target_wkt TEXT,
+            score REAL,
+            scale_factor REAL,
+            coverage REAL,
+            cuts INTEGER,
+            waste_area REAL,
+            target_area REAL,
+            valid_layout INTEGER NOT NULL DEFAULT 0,
+            perfect_complete_fit INTEGER NOT NULL DEFAULT 0,
+            metrics_json TEXT,
+            UNIQUE(run_id, candidate_index)
+        );
+        CREATE TABLE IF NOT EXISTS gd_generation_artifacts (
+            artifact_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL REFERENCES gd_generation_runs(run_id),
+            candidate_index INTEGER NOT NULL DEFAULT 0,
+            artifact_type TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            mime_type TEXT NOT NULL,
+            content BLOB NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS gd_generation_placements (
+            placement_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL REFERENCES gd_generation_runs(run_id),
+            candidate_index INTEGER NOT NULL,
+            piece_id TEXT,
+            source_id TEXT,
+            geometry_wkt TEXT,
+            area REAL,
+            placement_json TEXT
+        );
+        CREATE TABLE IF NOT EXISTS gd_generation_preferences (
+            preference_key TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            candidate_index INTEGER NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_runs_mode_created
+            ON gd_generation_runs(placement_mode, created_at);
+        CREATE INDEX IF NOT EXISTS idx_targets_run
+            ON gd_generation_targets(run_id, candidate_index);
+        CREATE INDEX IF NOT EXISTS idx_artifacts_run
+            ON gd_generation_artifacts(run_id, candidate_index, artifact_type);
+
+        -- Structured parametric snapshots for downstream PostgreSQL/CDE/RAG/MCP work.
+        CREATE TABLE IF NOT EXISTS gd_generation_parameters (
+            parameter_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL REFERENCES gd_generation_runs(run_id),
+            candidate_index INTEGER,
+            phase TEXT NOT NULL,
+            parameter_name TEXT NOT NULL,
+            value_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_parameters_run
+            ON gd_generation_parameters(run_id, candidate_index, phase);
+
+        CREATE TABLE IF NOT EXISTS gd_inventory_snapshots (
+            inventory_snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL REFERENCES gd_generation_runs(run_id),
+            candidate_index INTEGER NOT NULL,
+            piece_id TEXT NOT NULL,
+            inventory_source TEXT,
+            source_id TEXT,
+            batch_id TEXT,
+            area REAL,
+            perimeter REAL,
+            bounds_json TEXT,
+            polygon_wkt TEXT,
+            properties_json TEXT,
+            UNIQUE(run_id, candidate_index, piece_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_inventory_run
+            ON gd_inventory_snapshots(run_id, candidate_index);
+
+        CREATE TABLE IF NOT EXISTS gd_generation_scale_results (
+            scale_result_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL REFERENCES gd_generation_runs(run_id),
+            target_id INTEGER NOT NULL REFERENCES gd_generation_targets(target_id),
+            candidate_index INTEGER NOT NULL,
+            scale_index INTEGER NOT NULL,
+            scale_factor REAL,
+            score REAL,
+            coverage REAL,
+            cuts INTEGER,
+            waste_area REAL,
+            target_area REAL,
+            valid_layout INTEGER NOT NULL DEFAULT 0,
+            metrics_json TEXT,
+            UNIQUE(run_id, candidate_index, scale_index)
+        );
+        CREATE INDEX IF NOT EXISTS idx_scale_target
+            ON gd_generation_scale_results(target_id, scale_index);
+
+        CREATE TABLE IF NOT EXISTS gd_generation_placement_details (
+            placement_detail_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL REFERENCES gd_generation_runs(run_id),
+            target_id INTEGER NOT NULL REFERENCES gd_generation_targets(target_id),
+            scale_result_id INTEGER REFERENCES gd_generation_scale_results(scale_result_id),
+            candidate_index INTEGER NOT NULL,
+            placement_index INTEGER NOT NULL,
+            piece_id TEXT,
+            source_id TEXT,
+            batch_id TEXT,
+            source_geometry_wkt TEXT,
+            placed_geometry_wkt TEXT,
+            kept_geometry_wkt TEXT,
+            kept_area REAL,
+            placement_json TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_placement_details_target
+            ON gd_generation_placement_details(target_id, scale_result_id);
+
+        CREATE VIEW IF NOT EXISTS gd_large_fit_runs AS
+            SELECT * FROM gd_generation_runs WHERE placement_mode = 'cut_large';
+        CREATE VIEW IF NOT EXISTS gd_near_fit_runs AS
+            SELECT * FROM gd_generation_runs WHERE placement_mode = 'cut_near_fit';
+        CREATE VIEW IF NOT EXISTS gd_complete_fit_runs AS
+            SELECT * FROM gd_generation_runs WHERE placement_mode = 'fit_boundary';
+        CREATE VIEW IF NOT EXISTS gd_complete_fit_target_comparison AS
+            SELECT r.run_id, r.created_at, r.prompt, r.placement_mode,
+                   t.candidate_index, t.score, t.scale_factor, t.coverage,
+                   t.cuts, t.waste_area, t.target_area, t.valid_layout,
+                   t.perfect_complete_fit, t.metrics_json
+            FROM gd_generation_runs AS r
+            JOIN gd_generation_targets AS t ON t.run_id = r.run_id
+            WHERE r.placement_mode = 'fit_boundary';
+        """)
+        # Additive migration: existing databases and historical artifacts remain intact.
+        artifact_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(gd_generation_artifacts)")
+        }
+        if "target_id" not in artifact_columns:
+            conn.execute(
+                "ALTER TABLE gd_generation_artifacts ADD COLUMN target_id INTEGER "
+                "REFERENCES gd_generation_targets(target_id)"
+            )
+        run_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(gd_generation_runs)")
+        }
+        if "target_name" not in run_columns:
+            conn.execute("ALTER TABLE gd_generation_runs ADD COLUMN target_name TEXT")
+        # Backfill relational artifact links for records written by older versions.
+        conn.execute("""
+            UPDATE gd_generation_artifacts
+               SET target_id = (
+                   SELECT t.target_id
+                     FROM gd_generation_targets AS t
+                    WHERE t.run_id = gd_generation_artifacts.run_id
+                      AND t.candidate_index = gd_generation_artifacts.candidate_index
+                    LIMIT 1
+               )
+             WHERE target_id IS NULL
+               AND candidate_index > 0
+               AND EXISTS (
+                   SELECT 1 FROM gd_generation_targets AS t
+                    WHERE t.run_id = gd_generation_artifacts.run_id
+                      AND t.candidate_index = gd_generation_artifacts.candidate_index
+               )
+        """)
+        # Keep a short target label separate from the detailed generation prompt.
+        for old_run_id, old_prompt in conn.execute(
+            "SELECT run_id, prompt FROM gd_generation_runs WHERE target_name IS NULL"
+        ).fetchall():
+            conn.execute(
+                "UPDATE gd_generation_runs SET target_name=? WHERE run_id=?",
+                (_target_name_from_prompt(old_prompt), old_run_id),
+            )
+        # Refresh short labels that were stored from the generic fallback
+        # (for example "American Bison Standing" / "Grey Wolf Standing") so
+        # the object names shown in the UI are clean ("Bison", "Wolf").
+        for old_run_id, old_prompt, old_name in conn.execute(
+            "SELECT run_id, prompt, target_name FROM gd_generation_runs"
+        ).fetchall():
+            new_name = _target_name_from_prompt(old_prompt)
+            if new_name != old_name:
+                conn.execute(
+                    "UPDATE gd_generation_runs SET target_name=? WHERE run_id=?",
+                    (new_name, old_run_id),
+                )
+
+        # Backfill a truthful best-candidate snapshot for older targets that predate
+        # the scale/placement detail tables. scale_index=0 means historical best only;
+        # it must not be mistaken for a full Phase-2 scale sweep.
+        legacy_targets = conn.execute("""
+            SELECT t.target_id, t.run_id, t.candidate_index, t.scale_factor,
+                   t.score, t.coverage, t.cuts, t.waste_area, t.target_area,
+                   t.valid_layout, t.metrics_json
+              FROM gd_generation_targets AS t
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM gd_generation_scale_results AS s
+                  WHERE s.target_id=t.target_id
+             )
+        """).fetchall()
+        for target_row in legacy_targets:
+            (target_id, old_run_id, candidate_index, scale_factor, score,
+             coverage, cuts, waste_area, target_area, valid_layout, metrics_json) = target_row
+            cur = conn.execute("""
+                INSERT INTO gd_generation_scale_results
+                (run_id, target_id, candidate_index, scale_index, scale_factor,
+                 score, coverage, cuts, waste_area, target_area, valid_layout, metrics_json)
+                VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (old_run_id, target_id, candidate_index, scale_factor, score,
+                  coverage, cuts, waste_area, target_area, valid_layout, metrics_json))
+            historical_scale_id = cur.lastrowid
+            old_placements = conn.execute("""
+                SELECT piece_id, source_id, geometry_wkt, area, placement_json
+                  FROM gd_generation_placements
+                 WHERE run_id=? AND candidate_index=?
+                 ORDER BY placement_id
+            """, (old_run_id, candidate_index)).fetchall()
+            for placement_index, placement in enumerate(old_placements):
+                piece_id, source_id, geometry_wkt, area, placement_json = placement
+                conn.execute("""
+                    INSERT INTO gd_generation_placement_details
+                    (run_id, target_id, scale_result_id, candidate_index,
+                     placement_index, piece_id, source_id, kept_geometry_wkt,
+                     kept_area, placement_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (old_run_id, target_id, historical_scale_id, candidate_index,
+                      placement_index, piece_id, source_id, geometry_wkt, area,
+                      placement_json))
+_init_results_db()
+
+def _utc_now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+def _jsonable(value, depth=0):
+    """Convert runtime values into bounded JSON-safe snapshots for the results DB."""
+    if depth > 5:
+        return repr(value)[:500]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return {"type": "bytes", "length": len(value)}
+    # Shapely geometries: retain exact geometry plus useful parametric values.
+    if hasattr(value, "wkt") and hasattr(value, "area") and hasattr(value, "bounds"):
+        try:
+            return {
+                "geometry_type": getattr(value, "geom_type", type(value).__name__),
+                "wkt": value.wkt,
+                "area": float(value.area),
+                "length": float(value.length),
+                "bounds": [float(v) for v in value.bounds],
+                "is_empty": bool(value.is_empty),
+                "is_valid": bool(value.is_valid),
+            }
+        except Exception:
+            return repr(value)[:500]
+    if isinstance(value, dict):
+        return {
+            str(k): _jsonable(v, depth + 1)
+            for k, v in list(value.items())[:250]
+            if not str(k).startswith("_")
+        }
+    if isinstance(value, (list, tuple, set)):
+        return [_jsonable(v, depth + 1) for v in list(value)[:500]]
+    if hasattr(value, "tolist"):
+        try:
+            return _jsonable(value.tolist(), depth + 1)
+        except Exception:
+            pass
+    if hasattr(value, "__dict__"):
+        try:
+            return {
+                str(k): _jsonable(v, depth + 1)
+                for k, v in list(vars(value).items())[:250]
+                if not str(k).startswith("_")
+            }
+        except Exception:
+            pass
+    return repr(value)[:500]
+
+
+def _safe_json(value):
+    try:
+        return json.dumps(_jsonable(value), ensure_ascii=False, allow_nan=False)
+    except Exception:
+        try:
+            return json.dumps(str(value), ensure_ascii=False)
+        except Exception:
+            return "{}"
+
+
+def _save_parameter_snapshot(run_id, candidate_index, phase, parameters):
+    """Persist run/candidate configuration and computed parameters as key/value rows."""
+    if not parameters:
+        return
+    rows = []
+    for key, value in parameters.items():
+        rows.append((
+            str(run_id), candidate_index, str(phase), str(key),
+            _safe_json(value), _utc_now()
+        ))
+    with _results_connection() as conn:
+        conn.executemany(
+            """INSERT INTO gd_generation_parameters
+               (run_id, candidate_index, phase, parameter_name, value_json, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            rows,
+        )
+
+
+def _save_inventory_snapshot(run_id, candidate_index, inventory, inventory_source):
+    """Save the exact scrap inventory available to a target candidate."""
+    if not inventory:
+        return
+    rows = []
+    for piece in inventory:
+        geom = getattr(piece, "polygon", None)
+        try:
+            polygon_wkt = geom.wkt if geom is not None and not geom.is_empty else None
+            area = float(geom.area) if geom is not None and not geom.is_empty else None
+            perimeter = float(geom.length) if geom is not None and not geom.is_empty else None
+            bounds = [float(v) for v in geom.bounds] if geom is not None and not geom.is_empty else None
+        except Exception:
+            polygon_wkt, area, perimeter, bounds = None, None, None, None
+        piece_id = str(getattr(piece, "piece_id", "")) or "unknown"
+        source_id = None
+        batch_id = None
+        for attr in ("source_scrap_id", "scrap_id", "source_id"):
+            value = getattr(piece, attr, None)
+            if value is not None:
+                source_id = str(value)
+                break
+        for attr in ("batch_id", "source_batch_id", "batch_number"):
+            value = getattr(piece, attr, None)
+            if value is not None:
+                batch_id = str(value)
+                break
+        rows.append((
+            run_id, int(candidate_index), piece_id, str(inventory_source or ""),
+            source_id, batch_id, area, perimeter,
+            _safe_json(bounds), polygon_wkt, _safe_json(vars(piece) if hasattr(piece, "__dict__") else {})
+        ))
+    with _results_connection() as conn:
+        conn.executemany(
+            """INSERT OR REPLACE INTO gd_inventory_snapshots
+               (run_id, candidate_index, piece_id, inventory_source, source_id,
+                batch_id, area, perimeter, bounds_json, polygon_wkt, properties_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            rows,
+        )
+
+
+def _save_layout_details(run_id, target_id, candidate_index, scale_index, result):
+    """Persist each scale's metrics and each placed scrap's full parametric snapshot."""
+    layout = result.layout
+    valid = bool(puzzle_is_valid(result))
+    target_area = float(layout.target_polygon.area) if layout.target_polygon is not None else 0.0
+    scale_metrics = {
+        "score": float(result.score),
+        "scale_factor": float(result.scale_factor),
+        "coverage": float(getattr(layout, "coverage_ratio", 0.0) or 0.0),
+        "cuts": int(getattr(layout, "total_cuts", 0) or 0),
+        "waste_area": float(getattr(layout, "total_waste_area", 0.0) or 0.0),
+        "target_area": target_area,
+        "valid_layout": valid,
+        "placement_mode": getattr(layout, "placement_mode", None),
+        "layout": vars(layout) if hasattr(layout, "__dict__") else {},
+    }
+    with _results_connection() as conn:
+        cur = conn.execute(
+            """INSERT OR REPLACE INTO gd_generation_scale_results
+               (run_id, target_id, candidate_index, scale_index, scale_factor,
+                score, coverage, cuts, waste_area, target_area, valid_layout,
+                metrics_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (run_id, int(target_id), int(candidate_index), int(scale_index),
+             float(result.scale_factor), float(result.score),
+             scale_metrics["coverage"], scale_metrics["cuts"],
+             scale_metrics["waste_area"], target_area, int(valid),
+             _safe_json(scale_metrics)),
+        )
+        scale_result_id = cur.lastrowid
+
+        for placement_index, pp in enumerate(getattr(layout, "placed_pieces", []) or []):
+            piece = getattr(pp, "piece", None)
+            kept = getattr(pp, "intersection_with_target", None)
+            def _geom_wkt(obj):
+                try:
+                    return obj.wkt if obj is not None and not obj.is_empty else None
+                except Exception:
+                    return None
+            piece_geom = getattr(piece, "polygon", None) if piece is not None else None
+            # The placed (rotated/translated) geometry may be stored under a
+            # different attribute name depending on the model version.
+            placed_geom = None
+            for _attr in ("polygon", "placed_polygon", "transformed_polygon",
+                          "placed_geometry", "geometry"):
+                _candidate_geom = getattr(pp, _attr, None)
+                if _candidate_geom is not None:
+                    placed_geom = _candidate_geom
+                    break
+            piece_id = str(getattr(piece, "piece_id", "")) or None
+            source_id = None
+            batch_id = None
+            if piece is not None:
+                for attr in ("source_scrap_id", "scrap_id", "source_id"):
+                    value = getattr(piece, attr, None)
+                    if value is not None:
+                        source_id = str(value)
+                        break
+                for attr in ("batch_id", "source_batch_id", "batch_number"):
+                    value = getattr(piece, attr, None)
+                    if value is not None:
+                        batch_id = str(value)
+                        break
+            try:
+                kept_area = float(kept.area) if kept is not None and not kept.is_empty else 0.0
+            except Exception:
+                kept_area = 0.0
+            conn.execute(
+                """INSERT INTO gd_generation_placement_details
+                   (run_id, target_id, scale_result_id, candidate_index,
+                    placement_index, piece_id, source_id, batch_id,
+                    source_geometry_wkt, placed_geometry_wkt, kept_geometry_wkt,
+                    kept_area, placement_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (run_id, int(target_id), int(scale_result_id), int(candidate_index),
+                 int(placement_index), piece_id, source_id, batch_id,
+                 _geom_wkt(piece_geom),
+                 _geom_wkt(placed_geom),
+                 _geom_wkt(kept), kept_area,
+                 _safe_json({
+                     "placed_piece": vars(pp) if hasattr(pp, "__dict__") else {},
+                     "source_piece": vars(piece) if piece is not None and hasattr(piece, "__dict__") else {},
+                 })),
+            )
+    _save_parameter_snapshot(
+        run_id, candidate_index, f"scale_{scale_index}",
+        {k: v for k, v in scale_metrics.items() if k != "layout"}
+    )
+    return scale_result_id
+
+def _begin_saved_run(run_id, prompt, mode, image_backend, inventory_source,
+                     placement_mode, placement_mode_label, scale_min, scale_max,
+                     scale_step):
+    with _results_connection() as conn:
+        conn.execute("""
+            INSERT INTO gd_generation_runs
+            (run_id, created_at, placement_mode, placement_mode_label, target_name,
+             prompt, input_mode, image_backend, inventory_source, scale_min,
+             scale_max, scale_step, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running')
+        """, (run_id, _utc_now(), placement_mode, placement_mode_label,
+              _target_name_from_prompt(prompt), prompt, mode, image_backend,
+              inventory_source, float(scale_min), float(scale_max), float(scale_step)))
+
+def _save_artifact(run_id, candidate_index, artifact_type, path, mime_type=None):
+    """Snapshot an output into SQLite immediately, so later runs cannot replace it."""
+    path = Path(path)
+    if not path.is_file():
+        return False
+    try:
+        payload = path.read_bytes()
+        if mime_type is None:
+            suffix = path.suffix.lower()
+            mime_type = {
+                ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                ".json": "application/json", ".dxf": "application/dxf",
+                ".txt": "text/plain", ".svg": "image/svg+xml",
+            }.get(suffix, "application/octet-stream")
+        with _results_connection() as conn:
+            conn.execute("""
+                INSERT INTO gd_generation_artifacts
+                (run_id, candidate_index, artifact_type, file_name, mime_type,
+                 content, created_at, target_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, (
+                    SELECT target_id FROM gd_generation_targets
+                    WHERE run_id=? AND candidate_index=? LIMIT 1
+                ))
+            """, (run_id, int(candidate_index), artifact_type, path.name,
+                  mime_type, sqlite3.Binary(payload), _utc_now(),
+                  run_id, int(candidate_index)))
+        return True
+    except Exception as exc:
+        print(f"Could not save artifact {path}: {exc}")
+        return False
+
+def _save_target_result(run_id, candidate_index, result, all_results, target_poly,
+                        output_files, inventory=None, run_parameters=None,
+                        inventory_source=None):
+    """Save target metrics, all scale candidates, scrap snapshots and output artifacts."""
+    layout = result.layout
+    valid = bool(puzzle_is_valid(result))
+    target_area = float(layout.target_polygon.area) if layout.target_polygon is not None else 0.0
+    waste_area = float(getattr(layout, "total_waste_area", 0.0) or 0.0)
+    cuts = int(getattr(layout, "total_cuts", 0) or 0)
+    coverage = float(getattr(layout, "coverage_ratio", 0.0) or 0.0)
+    zero_tol = max(1e-7, target_area * 1e-7)
+    perfect = bool(
+        layout.placement_mode == "fit_boundary"
+        and valid
+        and coverage >= FULL_PUZZLE_COVERAGE
+        and cuts == 0
+        and abs(waste_area) <= zero_tol
+    )
+    try:
+        target_wkt = layout.target_polygon.wkt if layout.target_polygon is not None else None
+    except Exception:
+        target_wkt = None
+
+    metrics = {
+        "placement_mode": getattr(layout, "placement_mode", None),
+        "score": float(result.score),
+        "scale_factor": float(result.scale_factor),
+        "coverage_ratio": coverage,
+        "cuts": cuts,
+        "waste_area": waste_area,
+        "target_area": target_area,
+        "valid": valid,
+        "perfect_complete_fit": perfect,
+        "all_scale_count": len(all_results or []),
+        "target_polygon": _jsonable(layout.target_polygon),
+        "remaining_target": _jsonable(getattr(layout, "remaining_target", None)),
+        "layout_parameters": vars(layout) if hasattr(layout, "__dict__") else {},
+    }
+    with _results_connection() as conn:
+        cur = conn.execute("""
+            INSERT INTO gd_generation_targets
+            (run_id, candidate_index, target_wkt, score, scale_factor, coverage,
+             cuts, waste_area, target_area, valid_layout, perfect_complete_fit,
+             metrics_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (run_id, int(candidate_index), target_wkt, float(result.score),
+              float(result.scale_factor), coverage, cuts, waste_area, target_area,
+              int(valid), int(perfect), _safe_json(metrics)))
+        target_id = cur.lastrowid
+
+        # Keep the original placement table populated for compatibility.
+        for pp in getattr(layout, "placed_pieces", []):
+            kept = getattr(pp, "intersection_with_target", None)
+            try:
+                geom_wkt = kept.wkt if kept is not None and not kept.is_empty else None
+                area = float(kept.area) if kept is not None and not kept.is_empty else 0.0
+            except Exception:
+                geom_wkt, area = None, None
+            piece = getattr(pp, "piece", None)
+            piece_id = str(getattr(piece, "piece_id", "")) or None
+            source_id = None
+            for attr in ("source_scrap_id", "scrap_id", "source_id", "batch_id",
+                         "source_batch_id", "batch_number"):
+                value = getattr(piece, attr, None) if piece is not None else None
+                if value is not None:
+                    source_id = str(value)
+                    break
+            conn.execute("""
+                INSERT INTO gd_generation_placements
+                (run_id, candidate_index, piece_id, source_id, geometry_wkt, area,
+                 placement_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (run_id, int(candidate_index), piece_id, source_id, geom_wkt, area,
+                  _safe_json({
+                      "piece_id": piece_id, "source_id": source_id, "area": area,
+                      "placed_piece": vars(pp) if hasattr(pp, "__dict__") else {},
+                      "source_piece": vars(piece) if piece is not None and hasattr(piece, "__dict__") else {},
+                  })))
+
+    # Persist all inventory shapes available to this candidate, not just the used scraps.
+    _save_inventory_snapshot(
+        run_id, candidate_index, inventory or [], inventory_source
+    )
+    if run_parameters:
+        _save_parameter_snapshot(run_id, candidate_index, "candidate", run_parameters)
+
+    # Persist every scale result from Phase 2/4, including placements at each scale.
+    for scale_index, scale_result in enumerate(all_results or [], start=1):
+        _save_layout_details(run_id, target_id, candidate_index, scale_index, scale_result)
+
+    for artifact_type, path in output_files:
+        _save_artifact(run_id, candidate_index, artifact_type, path)
+
+def _finish_saved_run(run_id, status="complete", error=None):
+    with _results_connection() as conn:
+        conn.execute("""
+            UPDATE gd_generation_runs SET finished_at=?, status=?, error=?
+            WHERE run_id=?
+        """, (_utc_now(), status, error, run_id))
+
+
+def _reconcile_finished_saved_runs():
+    """Repair stale 'running' statuses only when all expected candidates were saved."""
+    with _results_connection() as conn:
+        running = conn.execute("""
+            SELECT run_id, input_mode
+              FROM gd_generation_runs
+             WHERE status='running'
+        """).fetchall()
+        for run_id, input_mode in running:
+            expected = 1 if input_mode == "Existing image" else 3
+            candidates = conn.execute("""
+                SELECT t.candidate_index,
+                       SUM(CASE WHEN a.artifact_type='winning_layout' THEN 1 ELSE 0 END)
+                  FROM gd_generation_targets AS t
+                  LEFT JOIN gd_generation_artifacts AS a
+                    ON a.run_id=t.run_id AND a.candidate_index=t.candidate_index
+                 WHERE t.run_id=?
+                 GROUP BY t.candidate_index
+                 ORDER BY t.candidate_index
+            """, (run_id,)).fetchall()
+            if len(candidates) >= expected and all(int(row[1] or 0) > 0 for row in candidates):
+                latest_artifact = conn.execute(
+                    "SELECT MAX(created_at) FROM gd_generation_artifacts WHERE run_id=?",
+                    (run_id,),
+                ).fetchone()[0]
+                conn.execute("""
+                    UPDATE gd_generation_runs
+                       SET status='complete', finished_at=COALESCE(?, ?), error=NULL
+                     WHERE run_id=? AND status='running'
+                """, (latest_artifact, _utc_now(), run_id))
+
+
+_reconcile_finished_saved_runs()
+
+
+def get_best_saved_complete_fit():
+    """Return the highest-scoring saved target that satisfies strict Complete Fit criteria.
+
+    Intended for database/MCP use; it does not add UI or change generation.
+    Returns a dict, or None if no saved result qualifies.
+    """
+    with _results_connection() as conn:
+        row = conn.execute("""
+            SELECT r.run_id, r.created_at, r.prompt, t.candidate_index,
+                   t.score, t.scale_factor, t.coverage, t.cuts, t.waste_area,
+                   t.target_area, t.metrics_json
+            FROM gd_generation_runs AS r
+            JOIN gd_generation_targets AS t ON t.run_id = r.run_id
+            WHERE r.placement_mode = 'fit_boundary'
+              AND r.status = 'complete'
+              AND t.valid_layout = 1
+              AND t.perfect_complete_fit = 1
+              AND t.coverage >= ?
+              AND t.cuts = 0
+              AND ABS(t.waste_area) <= MAX(0.0000001, t.target_area * 0.0000001)
+            ORDER BY t.score DESC, t.coverage DESC, t.waste_area ASC
+            LIMIT 1
+        """, (FULL_PUZZLE_COVERAGE,)).fetchone()
+    if row is None:
+        return None
+    keys = ("run_id", "created_at", "prompt", "candidate_index", "score",
+            "scale_factor", "coverage", "cuts", "waste_area", "target_area",
+            "metrics_json")
+    return dict(zip(keys, row))
+
+
+def get_best_saved_complete_fit_candidate():
+    """Return the best saved valid Complete Fit candidate, even if not perfect.
+
+    This is a reporting/query helper only; it does not affect layout generation.
+    Perfect results are always preferred. Otherwise, zero-cut/zero-waste valid
+    layouts rank first, followed by coverage and fitness score.
+    """
+    with _results_connection() as conn:
+        rows = conn.execute("""
+            SELECT r.run_id, r.created_at, r.prompt, t.candidate_index,
+                   t.score, t.scale_factor, t.coverage, t.cuts, t.waste_area,
+                   t.target_area, t.valid_layout, t.perfect_complete_fit
+            FROM gd_generation_runs AS r
+            JOIN gd_generation_targets AS t ON t.run_id = r.run_id
+            WHERE r.placement_mode = 'fit_boundary'
+              AND r.status = 'complete'
+            ORDER BY r.created_at DESC
+        """).fetchall()
+    if not rows:
+        return None
+
+    def rank(row):
+        run_id, created_at, prompt, candidate_index, score, scale, coverage, cuts, waste, area, valid, perfect = row
+        zero_tol = max(1e-7, float(area or 0.0) * 1e-7)
+        zero_waste = abs(float(waste or 0.0)) <= zero_tol
+        return (
+            int(bool(perfect)),
+            int(bool(valid)),
+            int(bool(cuts == 0 and zero_waste)),
+            float(coverage or 0.0),
+            float(score or 0.0),
+            -float(waste or 0.0),
+        )
+
+    winner = max((row for row in rows if bool(row[10])), key=rank, default=None)
+    if winner is None:
+        return None
+    keys = ("run_id", "created_at", "prompt", "candidate_index", "score",
+            "scale_factor", "coverage", "cuts", "waste_area", "target_area",
+            "valid_layout", "perfect_complete_fit")
+    return dict(zip(keys, winner))
+
+
+def _get_saved_artifact(run_id, candidate_index, artifact_type):
+    """Return the newest saved artifact bytes from SQLite, or None if absent."""
+    if not run_id:
+        return None
+    try:
+        with _results_connection() as conn:
+            row = conn.execute("""
+                SELECT file_name, mime_type, content
+                FROM gd_generation_artifacts
+                WHERE run_id=? AND candidate_index=? AND artifact_type=?
+                ORDER BY artifact_id DESC LIMIT 1
+            """, (run_id, int(candidate_index), artifact_type)).fetchone()
+        if row:
+            return {"file_name": row[0], "mime_type": row[1], "content": bytes(row[2])}
+    except sqlite3.Error as exc:
+        print(f"Could not retrieve saved artifact from SQLite: {exc}")
+    return None
+
+
+
+def get_generation_run_details(run_id):
+    """Return one run and its relational children as plain dictionaries for MCP/CDE use."""
+    with _results_connection() as conn:
+        conn.row_factory = sqlite3.Row
+        run = conn.execute(
+            "SELECT * FROM gd_generation_runs WHERE run_id=?", (str(run_id),)
+        ).fetchone()
+        if run is None:
+            return None
+        targets = conn.execute(
+            "SELECT * FROM gd_generation_targets WHERE run_id=? ORDER BY candidate_index",
+            (str(run_id),),
+        ).fetchall()
+        result = dict(run)
+        result["targets"] = []
+        for target in targets:
+            target_dict = dict(target)
+            target_id = target_dict["target_id"]
+            target_dict["scale_results"] = [
+                dict(row) for row in conn.execute(
+                    "SELECT * FROM gd_generation_scale_results WHERE target_id=? ORDER BY scale_index",
+                    (target_id,),
+                ).fetchall()
+            ]
+            target_dict["placements"] = [
+                dict(row) for row in conn.execute(
+                    "SELECT * FROM gd_generation_placement_details WHERE target_id=? ORDER BY scale_result_id, placement_index",
+                    (target_id,),
+                ).fetchall()
+            ]
+            target_dict["inventory"] = [
+                dict(row) for row in conn.execute(
+                    "SELECT * FROM gd_inventory_snapshots WHERE run_id=? AND candidate_index=? ORDER BY piece_id",
+                    (str(run_id), target_dict["candidate_index"]),
+                ).fetchall()
+            ]
+            target_dict["parameters"] = [
+                dict(row) for row in conn.execute(
+                    "SELECT * FROM gd_generation_parameters WHERE run_id=? AND candidate_index=? ORDER BY phase, parameter_name",
+                    (str(run_id), target_dict["candidate_index"]),
+                ).fetchall()
+            ]
+            result["targets"].append(target_dict)
+        result["run_parameters"] = [
+            dict(row) for row in conn.execute(
+                "SELECT * FROM gd_generation_parameters WHERE run_id=? AND candidate_index IS NULL ORDER BY phase, parameter_name",
+                (str(run_id),),
+            ).fetchall()
+        ]
+        result["artifacts"] = [
+            dict(row) for row in conn.execute(
+                "SELECT artifact_id, target_id, candidate_index, artifact_type, file_name, mime_type, length(content) AS size_bytes, created_at FROM gd_generation_artifacts WHERE run_id=? ORDER BY artifact_id",
+                (str(run_id),),
+            ).fetchall()
+        ]
+        return result
+
+def _show_saved_generation_history():
+    """Show persistent history and compare all saved Complete Fit targets."""
+    st.divider()
+    st.header("Saved Generation History")
+    st.caption(
+        "Every run is saved separately by placement mode. Images and DXF files are "
+        "stored inside generative_design_results_new.db; old runs are not replaced."
+    )
+    try:
+        with _results_connection() as conn:
+            runs = conn.execute("""
+                SELECT r.run_id, r.created_at, r.placement_mode_label, r.placement_mode,
+                       r.prompt, r.status, t.candidate_index, t.score, t.scale_factor,
+                       t.coverage, t.cuts, t.waste_area, t.valid_layout,
+                       t.perfect_complete_fit
+                FROM gd_generation_runs r
+                LEFT JOIN gd_generation_targets t ON t.run_id=r.run_id
+                ORDER BY r.created_at DESC, t.candidate_index ASC
+            """).fetchall()
+            mode_rows = conn.execute("""
+                SELECT DISTINCT placement_mode, placement_mode_label
+                FROM gd_generation_runs ORDER BY placement_mode
+            """).fetchall()
+    except sqlite3.Error as exc:
+        st.error(f"Could not read saved generation history: {exc}")
+        return
+
+    if not runs:
+        st.info("No saved generations yet. Run the pipeline to create the first record.")
+        return
+
+    labels = ["All modes"] + [row[1] for row in mode_rows]
+    selected_label = st.selectbox("Filter saved runs by placement mode", labels,
+                                  key="saved_history_mode_filter")
+    mode_map = {row[1]: row[0] for row in mode_rows}
+    filtered = [r for r in runs if selected_label == "All modes" or r[3] == mode_map[selected_label]]
+    st.write(f"Saved target results: **{len(filtered)}**")
+    with st.expander("Compare Complete Fit targets", expanded=True):
+        complete = [r for r in runs if r[3] == "fit_boundary" and r[6] is not None]
+        perfect = [r for r in complete if bool(r[13])]
+        if perfect:
+            # Highest score among only the strict zero-cut/zero-waste complete fits.
+            winner = max(perfect, key=lambda r: (float(r[7] or 0), float(r[8] or 0)))
+            st.success(
+                f"Best perfect Complete Fit: {winner[4] or 'Target'} — "
+                f"coverage {float(winner[9] or 0)*100:.2f}%, cuts {winner[10]}, "
+                f"waste {float(winner[11] or 0):.6g}, score {float(winner[7] or 0):.4f}"
+            )
+            st.caption(f"Run {winner[0]} · Candidate {winner[6]} · {winner[1]}")
+        else:
+            st.warning(
+                "No saved Complete Fit target currently satisfies every strict condition: "
+                "valid layout, full coverage, zero cuts, and zero waste. "
+                "The closest results are still preserved below; none is falsely labelled perfect."
+            )
+        if complete:
+            st.dataframe([{
+                "Date": r[1], "Prompt": r[4] or "", "Run ID": r[0][:8],
+                "Coverage %": round(float(r[9] or 0) * 100, 3),
+                "Cuts": r[10], "Waste area": r[11], "Score": r[7],
+                "Valid": bool(r[12]), "Perfect complete fit": bool(r[13]),
+            } for r in complete], use_container_width=True, hide_index=True)
+
+    choices = []
+    for r in filtered:
+        if r[6] is not None:
+            short_prompt = (r[4] or "No prompt").replace("\n", " ")[:55]
+            choices.append((f"{r[2]} | {r[1]} | {short_prompt} | candidate {r[6]} | {r[0][:8]}",
+                            r[0], int(r[6])))
+        else:
+            choices.append((f"{r[2]} | {r[1]} | {r[4] or 'No prompt'} | {r[5]} | {r[0][:8]}",
+                            r[0], None))
+    if not choices:
+        return
+    chosen_label = st.selectbox("Open a saved run", [c[0] for c in choices],
+                                key="saved_history_run")
+    chosen = next(c for c in choices if c[0] == chosen_label)
+    run_id, candidate_index = chosen[1], chosen[2]
+    with _results_connection() as conn:
+        run_info = conn.execute("""
+            SELECT created_at, placement_mode_label, prompt, input_mode, image_backend,
+                   inventory_source, status, scale_min, scale_max, scale_step
+            FROM gd_generation_runs WHERE run_id=?
+        """, (run_id,)).fetchone()
+        if candidate_index is not None:
+            target_info = conn.execute("""
+                SELECT score, scale_factor, coverage, cuts, waste_area, valid_layout,
+                       perfect_complete_fit, target_wkt, metrics_json
+                FROM gd_generation_targets WHERE run_id=? AND candidate_index=?
+            """, (run_id, candidate_index)).fetchone()
+            artifacts = conn.execute("""
+                SELECT artifact_type, file_name, mime_type, content
+                FROM gd_generation_artifacts WHERE run_id=? AND candidate_index IN (0, ?)
+                ORDER BY artifact_id
+            """, (run_id, candidate_index)).fetchall()
+        else:
+            target_info = None
+            artifacts = conn.execute("""
+                SELECT artifact_type, file_name, mime_type, content
+                FROM gd_generation_artifacts WHERE run_id=? ORDER BY artifact_id
+            """, (run_id,)).fetchall()
+    if run_info:
+        st.markdown(f"**{run_info[1]}** · {run_info[0]} · Status: {run_info[6]}")
+        st.write(f"Prompt: {run_info[2] or '(none)'}")
+        st.caption(
+            f"Input: {run_info[3]} · Backend: {run_info[4]} · Inventory: {run_info[5]} · "
+            f"Scale range: {run_info[7]}–{run_info[8]} (step {run_info[9]})"
+        )
+    if target_info:
+        score, scale, coverage, cuts, waste, valid, perfect_flag, target_wkt, metrics_json = target_info
+        mcols = st.columns(5)
+        mcols[0].metric("Coverage", f"{float(coverage or 0)*100:.2f}%")
+        mcols[1].metric("Cuts", int(cuts or 0))
+        mcols[2].metric("Waste area", f"{float(waste or 0):.6g}")
+        mcols[3].metric("Score", f"{float(score or 0):.4f}")
+        mcols[4].metric("Valid", "Yes" if valid else "No")
+        if perfect_flag:
+            st.success("This saved target meets the strict Complete Fit conditions.")
+    if artifacts:
+        st.markdown("**Saved images and files**")
+        image_types = {"generated_image", "silhouette", "contour", "winning_layout",
+                       "all_scales_layout", "clean_layout", "top3_clean_layout",
+                       "score_curve", "cut_diagram"}
+        seen = set()
+        for artifact_type, file_name, mime_type, content in artifacts:
+            dedupe = (artifact_type, file_name)
+            if dedupe in seen:
+                continue
+            seen.add(dedupe)
+            if mime_type.startswith("image/") or artifact_type in image_types:
+                st.markdown(f"**{artifact_type.replace('_', ' ').title()} — {file_name}**")
+                st.image(bytes(content), use_container_width=True)
+            st.download_button(
+                f"Download {file_name}",
+                data=bytes(content), file_name=file_name, mime=mime_type,
+                key=f"saved_artifact_{run_id}_{candidate_index}_{artifact_type}_{file_name}"
+            )
+    else:
+        st.info("This run has no saved artifacts associated with the selected target.")
 # ---------------------------------------------------------------------------
 # Additional clean layout visualisation
 # ---------------------------------------------------------------------------
@@ -757,9 +1779,10 @@ def _load_selection_inventory(source):
     try:
         if source == "ScrapWMS database":
             return load_wms_inventory_pieces()
+        # SQLite only: no JSON / built-in fallback.
         return load_inventory_from_sqlite(
             BASE_DIR / "scrap_inventory.db", bounds=BOUNDS
-        ) or build_inventory()
+        ) or []
     except Exception as exc:
         st.warning(f"Could not load scrap shapes for selection: {exc}")
         return []
@@ -1112,6 +2135,29 @@ if user_message:
 # ---------------------------------------------------------------------------
 def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale_step):
     status = st.status("Running pipeline…", expanded=True)
+    run_id = str(uuid.uuid4())
+    st.session_state["active_generation_run_id"] = run_id
+    _begin_saved_run(
+        run_id, prompt, mode, image_backend, inventory_source, placement_mode,
+        placement_mode_label, scale_min, scale_max, scale_step
+    )
+    _save_parameter_snapshot(run_id, None, "run_configuration", {
+        "bounds": BOUNDS,
+        "fitness_weights": FITNESS_W,
+        "layout_kwargs": LAYOUT_KWARGS,
+        "scale_min": scale_min,
+        "scale_max": scale_max,
+        "scale_step": scale_step,
+        "input_mode": mode,
+        "image_backend": image_backend,
+        "inventory_source": inventory_source,
+        "placement_mode": placement_mode,
+        "placement_mode_label": placement_mode_label,
+        "inference_steps": steps,
+        "selected_scrap_ids": st.session_state.get("selected_scrap_ids", []),
+        "full_puzzle_coverage_threshold": FULL_PUZZLE_COVERAGE,
+        "contour_extraction": {"epsilon_factor": 0.008, "min_area_ratio": 0.015},
+    })
     exported_dxf_paths = []
     # Load ScrapWMS inventory once per pipeline run when that source is selected.
     # The existing JSON/built-in inventory path is unchanged.
@@ -1121,6 +2167,7 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
         wms_inventory = load_wms_inventory_pieces()
         if not wms_inventory:
             st.error("No valid available ScrapWMS scrap polygons were found in the database.")
+            _finish_saved_run(run_id, "failed", "No valid ScrapWMS scrap polygons")
             return None
         st.info(f"Loaded {len(wms_inventory)} valid ScrapWMS scrap pieces.")
     # ── Phase 1 ──────────────────────────────────────────────────────────
@@ -1128,6 +2175,7 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
     if mode == "Existing image":
         if uploaded_file is None:
             st.error("Please upload an image.")
+            _finish_saved_run(run_id, "failed", "No image uploaded")
             return None
         suffix = Path(uploaded_file.name).suffix or ".png"
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as f:
@@ -1139,6 +2187,7 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
                 image_path=img_path, prompt=prompt,
                 output_path=str(BASE_DIR / "silhouette")
             )
+            _save_artifact(run_id, 0, "uploaded_input", img_path)
         finally:
             os.unlink(img_path)
     elif mode == "SDXL-Turbo" and image_backend == "online":
@@ -1159,6 +2208,7 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
                 "Check your internet connection and .env keys, "
                 "or switch to Offline (SDXL-Turbo)."
             )
+            _finish_saved_run(run_id, "failed", str(exc))
             return None
     elif mode == "SDXL-Turbo":
         if torch.cuda.is_available():
@@ -1182,13 +2232,27 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
         silhouettes = [silhouette]
     status.write("Phase 1 — contour extraction...")
     results = []
+    candidate_failures = []
     for idx, silhouette in enumerate(silhouettes):
         c_ext = ContourExtractor(
             epsilon_factor=0.008,
             min_area_ratio=0.015
         )
         target_poly, raw_contour = c_ext.extract(silhouette)
+        candidate_no = idx + 1
         if target_poly is None:
+            # Preserve Phase-1 images even when contour extraction fails.
+            _save_artifact(
+                run_id, candidate_no, "generated_image",
+                BASE_DIR / f"generated_raw_{candidate_no}.png"
+            )
+            _save_artifact(
+                run_id, candidate_no, "silhouette",
+                BASE_DIR / f"silhouette_{candidate_no}.png"
+            )
+            candidate_failures.append(
+                f"Candidate {candidate_no}: contour extraction did not produce a target polygon"
+            )
             continue
         c_ext.visualize(
             silhouette,
@@ -1199,10 +2263,19 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
         if inventory_source == "ScrapWMS database":
             inventory = list(wms_inventory)
         else:
+            # SQLite only: no JSON / built-in fallback.
             inventory = load_inventory_from_sqlite(
                 BASE_DIR / "scrap_inventory.db",
                 bounds=BOUNDS,
-            ) or build_inventory()
+            )
+            if not inventory:
+                st.error(
+                    "No scrap pieces were loaded from scrap_inventory.db. "
+                    "Check that the database exists next to app.py and contains "
+                    "'Available' scraps."
+                )
+                _finish_saved_run(run_id, "failed", "No scrap pieces in scrap_inventory.db")
+                return None
 
         # Apply the optional UI selection before Phase 2/3.  With no selected
         # shapes, preserve the original full-inventory workflow exactly.
@@ -1216,6 +2289,7 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
                     "The selected scrap shapes are not available in the current "
                     "inventory. Please select the shapes again."
                 )
+                _finish_saved_run(run_id, "failed", "Selected scrap shapes unavailable")
                 return None
 
         optimizer = MultiScaleOptimizer(
@@ -1235,6 +2309,9 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
         selector.add_all(optimizer.all_results)
         best = selector.best()
         if best is None:
+            candidate_failures.append(
+                f"Candidate {candidate_no}: optimizer produced no best layout"
+            )
             continue
         print(
             f"Selected scale={best.scale_factor:.0%} | "
@@ -1300,13 +2377,529 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
         except Exception as e:
             st.error(f"DXF export failed: {e}")
             print("DXF ERROR:", e)
+        # Snapshot every output for this candidate into SQLite. Files are copied
+        # as BLOBs now, before a later run reuses the same filenames.
+        candidate_no = idx + 1
+        candidate_files = [
+            # Only associate generated_raw files with runs that generated them.
+            # Existing-image mode stores the uploaded original as uploaded_input.
+            *(
+                [("generated_image", BASE_DIR / f"generated_raw_{candidate_no}.png")]
+                if mode == "SDXL-Turbo"
+                else []
+            ),
+            ("silhouette", BASE_DIR / f"silhouette_{candidate_no}.png"),
+            ("contour", BASE_DIR / f"contour_debug_{candidate_no}.png"),
+            ("winning_layout", BASE_DIR / f"output_layout_{candidate_no}.png"),
+            ("all_scales_layout", BASE_DIR / f"all_scales_layout_{candidate_no}.png"),
+            ("clean_layout", BASE_DIR / f"clean_layout_{candidate_no}.png"),
+            ("score_curve", BASE_DIR / f"score_curve_{candidate_no}.png"),
+            ("dxf", BASE_DIR / f"best_layout_{candidate_no}.dxf"),
+        ]
+        for rank in range(1, 4):
+            candidate_files.append((
+                "top3_clean_layout",
+                BASE_DIR / f"top3_clean_layout_{candidate_no}_{rank}.png"
+            ))
+        cuts_dir = BASE_DIR / f"cuts_output_{candidate_no}"
+        if cuts_dir.exists():
+            for cut_file in sorted(cuts_dir.iterdir()):
+                if cut_file.is_file() and cut_file.suffix.lower() in {".png", ".json", ".dxf"}:
+                    artifact_type = (
+                        "cut_diagram" if cut_file.suffix.lower() == ".png"
+                        else "cut_metadata" if cut_file.suffix.lower() == ".json"
+                        else "cut_dxf"
+                    )
+                    candidate_files.append((artifact_type, cut_file))
+        _save_target_result(
+            run_id, candidate_no, best, optimizer.all_results, target_poly,
+            candidate_files,
+            inventory=inventory,
+            inventory_source=inventory_source,
+            run_parameters={
+                "target_polygon": target_poly,
+                "raw_contour": raw_contour,
+                "normalized_target_polygon": target_norm,
+                "bounds": BOUNDS,
+                "fitness_weights": FITNESS_W,
+                "layout_kwargs": {**LAYOUT_KWARGS, "placement_mode": placement_mode},
+                "scale_min": scale_min,
+                "scale_max": scale_max,
+                "scale_step": scale_step,
+                "selected_scrap_ids": st.session_state.get("selected_scrap_ids", []),
+                "candidate_index": candidate_no,
+                "phase2_all_results_count": len(optimizer.all_results or []),
+            },
+        )
         results.append((best, selector, optimizer.all_results))
     status.update(
         label="Pipeline complete!",
         state="complete"
     )
     st.session_state["exported_dxf_paths"] = exported_dxf_paths
+    final_status = "complete" if results else "no_valid_target"
+    final_error = "; ".join(candidate_failures) if candidate_failures else None
+    _finish_saved_run(run_id, final_status, final_error)
     return results
+
+
+def _complete_fit_candidate_rank(row):
+    """Rank one saved Complete Fit candidate.
+
+    row = (candidate_index, score, scale_factor, coverage, cuts,
+           waste_area, target_area, valid_layout, perfect_complete_fit)
+    Perfect fits come first, then valid layouts, then zero-cut/zero-waste,
+    then higher coverage, higher fitness score and lower waste.
+    """
+    (_candidate, score, scale, coverage, cuts, waste, area, valid, perfect) = row
+    zero_tol = max(1e-7, float(area or 0.0) * 1e-7)
+    zero_waste = abs(float(waste or 0.0)) <= zero_tol
+    return (
+        int(bool(perfect)),
+        int(bool(valid)),
+        int(int(cuts or 0) == 0 and zero_waste),
+        float(coverage or 0.0),
+        float(score or 0.0),
+        -float(waste or 0.0),
+    )
+
+
+def _complete_fit_status_text(winner):
+    best_cuts = int(winner[4] or 0)
+    best_waste = float(winner[5] or 0.0)
+    if bool(winner[8]):
+        return "Perfect Complete Fit"
+    if bool(winner[7]) and best_cuts == 0 and abs(best_waste) <= max(
+        1e-7, float(winner[6] or 0.0) * 1e-7
+    ):
+        return "Best valid zero-cut / zero-waste fit"
+    if bool(winner[7]):
+        return "Best valid fit"
+    return "Best available candidate (layout validity needs review)"
+
+
+def _get_saved_artifacts_bulk(run_id, artifact_types):
+    """Load the newest saved artifact of each type for every candidate of a run
+    with ONE query.  Returns {(candidate_index, artifact_type): artifact_dict}."""
+    found = {}
+    if not run_id:
+        return found
+    placeholders = ",".join("?" for _ in artifact_types)
+    try:
+        with _results_connection() as conn:
+            rows = conn.execute(
+                f"""SELECT candidate_index, artifact_type, file_name, mime_type, content
+                      FROM gd_generation_artifacts
+                     WHERE run_id=? AND artifact_type IN ({placeholders})
+                     ORDER BY artifact_id""",
+                (run_id, *artifact_types),
+            ).fetchall()
+        for cand, a_type, file_name, mime_type, content in rows:
+            found[(int(cand), a_type)] = {
+                "file_name": file_name,
+                "mime_type": mime_type,
+                "content": bytes(content),
+            }
+    except sqlite3.Error as exc:
+        print(f"Could not retrieve saved artifacts from SQLite: {exc}")
+    return found
+
+
+def _render_preferred_candidates_summary(placement_mode_filter):
+    """Show the candidates the user selected as preferred for ONE placement mode
+    only (Large Fit, Near Fit or Complete Fit), one by one, newest first.
+
+    The current mode only ever shows its own preferred candidates; selections
+    made in the other two modes are not shown here.
+    For each selected candidate: its generated image, its all-scale layouts and
+    its output (winning) layout.  Display only; nothing is generated, ranked or
+    saved here.
+    """
+    if not placement_mode_filter:
+        return
+    mode_title = {
+        "cut_large": "Large Fit",
+        "cut_near_fit": "Near Fit",
+        "fit_boundary": "Complete Fit",
+    }.get(placement_mode_filter, str(placement_mode_filter))
+    try:
+        with _results_connection() as conn:
+            rows = conn.execute("""
+                SELECT p.run_id, p.candidate_index, p.updated_at,
+                       COALESCE(r.target_name, 'Target'), r.placement_mode_label,
+                       r.created_at, t.coverage, t.cuts, t.scale_factor, t.score
+                  FROM gd_generation_preferences AS p
+                  JOIN gd_generation_runs AS r ON r.run_id = p.run_id
+                  LEFT JOIN gd_generation_targets AS t
+                    ON t.run_id = p.run_id AND t.candidate_index = p.candidate_index
+                 WHERE p.preference_key LIKE 'preferred_candidate:%'
+                   AND r.placement_mode = ?
+                 ORDER BY p.updated_at DESC
+            """, (placement_mode_filter,)).fetchall()
+    except sqlite3.Error as exc:
+        print(f"Could not read preferred candidates: {exc}")
+        return
+    if not rows:
+        return
+
+    st.divider()
+    st.header(f"⭐ Your Preferred Candidates — {mode_title}")
+    st.caption(
+        f"Candidates you selected as preferred in {mode_title} mode, "
+        "newest selection first."
+    )
+    for (run_id, candidate_index, updated_at, target_name, mode_label, created_at,
+         coverage, cuts, scale_factor, score) in rows:
+        ci = int(candidate_index)
+        st.subheader(f"{target_name} — Candidate {ci}")
+        details = f"{mode_label} · generated {created_at} · selected {updated_at}"
+        if coverage is not None:
+            details += (
+                f" · Coverage {float(coverage or 0.0) * 100:.2f}%"
+                f" · Cuts {int(cuts or 0)}"
+                f" · Scale {float(scale_factor or 0.0) * 100:.0f}%"
+                f" · Score {float(score or 0.0):.4f}"
+            )
+        st.caption(details)
+
+        arts = _get_saved_artifacts_bulk(
+            run_id,
+            ("generated_image", "uploaded_input", "silhouette",
+             "all_scales_layout", "winning_layout"),
+        )
+        generated = (
+            arts.get((ci, "generated_image"))
+            or arts.get((0, "uploaded_input"))
+            or arts.get((ci, "uploaded_input"))
+            or arts.get((ci, "silhouette"))
+        )
+        columns = st.columns(3)
+        with columns[0]:
+            st.markdown("**Generated image**")
+            if generated:
+                st.image(generated["content"], use_container_width=True)
+            else:
+                st.info("Generated image was not saved.")
+        with columns[1]:
+            st.markdown("**All scale layouts**")
+            scales_artifact = arts.get((ci, "all_scales_layout"))
+            if scales_artifact:
+                st.image(scales_artifact["content"], use_container_width=True)
+            else:
+                st.caption("All-scale layout image is unavailable.")
+        with columns[2]:
+            st.markdown("**Output layout**")
+            layout_artifact = arts.get((ci, "winning_layout"))
+            if layout_artifact:
+                st.image(layout_artifact["content"], use_container_width=True)
+            else:
+                st.caption("Output layout image is unavailable.")
+    st.divider()
+
+
+def _render_complete_fit_group(group, heading):
+    """Render ONE generated object in aligned rows, one column per candidate:
+
+        row 1  generated target image (Candidate 1 | 2 | 3)
+        row 2  Complete Fit placement
+        row 3  all-scale layouts (top-3 scales)
+        row 4  metrics + best-candidate badge
+        row 5  DXF downloads
+        then the object's best candidate summary.
+    Heavy extras (clean layout, score graph, per-piece cuts) are loaded only
+    when requested, so the page never floods the browser with images.
+    """
+    run_id = group["run_id"]
+    created_at = group["created_at"]
+    target_name = group["target_name"]
+    candidates = group["candidates"]
+    winner = group["winner"]
+    winner_index = int(winner[0])
+    preferred_index = _get_preferred_candidate(run_id)
+
+    st.subheader(heading)
+    st.caption(f"Generated {created_at}")
+
+    arts = _get_saved_artifacts_bulk(
+        run_id,
+        ("generated_image", "uploaded_input", "silhouette",
+         "winning_layout", "all_scales_layout", "dxf"),
+    )
+    count = max(len(candidates), 1)
+
+    def _row():
+        return st.columns(count)
+
+    # Row 1 — generated target images.
+    st.markdown("**Generated images**")
+    cols = _row()
+    for col, cand in zip(cols, candidates):
+        ci = int(cand[0])
+        with col:
+            st.markdown(f"Candidate {ci}")
+            generated = (
+                arts.get((ci, "generated_image"))
+                or arts.get((0, "uploaded_input"))
+                or arts.get((ci, "uploaded_input"))
+                or arts.get((ci, "silhouette"))
+            )
+            if generated:
+                st.image(generated["content"], use_container_width=True)
+            else:
+                st.info("Generated image was not saved.")
+
+    # Row 2 — Complete Fit placement.
+    st.markdown("**Complete Fit placement**")
+    cols = _row()
+    for col, cand in zip(cols, candidates):
+        ci = int(cand[0])
+        with col:
+            st.caption(f"Candidate {ci}")
+            layout_artifact = arts.get((ci, "winning_layout"))
+            if layout_artifact:
+                st.image(layout_artifact["content"], use_container_width=True)
+            else:
+                st.warning("Complete Fit layout image is unavailable.")
+
+    # Row 3 — all-scale layouts.
+    st.markdown("**All scale layouts**")
+    cols = _row()
+    for col, cand in zip(cols, candidates):
+        ci = int(cand[0])
+        with col:
+            st.caption(f"Candidate {ci}")
+            scales_artifact = arts.get((ci, "all_scales_layout"))
+            if scales_artifact:
+                st.image(scales_artifact["content"], use_container_width=True)
+            else:
+                st.caption("All-scale layout image is unavailable.")
+
+    # Row 4 — metrics per candidate.
+    st.markdown("**Results**")
+    cols = _row()
+    for col, cand in zip(cols, candidates):
+        (candidate_index, score, scale_factor, coverage, cuts,
+         waste_area, target_area, valid, perfect) = cand
+        with col:
+            st.markdown(f"Candidate {int(candidate_index)}")
+            st.metric("Coverage", f"{float(coverage or 0.0) * 100:.2f}%")
+            small_metrics = st.columns(2)
+            small_metrics[0].metric("Cuts", int(cuts or 0))
+            small_metrics[1].metric("Scale", f"{float(scale_factor or 0.0) * 100:.0f}%")
+            st.caption(
+                f"Score {float(score or 0.0):.4f} · "
+                f"Waste {float(waste_area or 0.0):.4g}"
+            )
+            if int(candidate_index) == winner_index:
+                st.success(f"Best candidate for {target_name}")
+            elif not valid:
+                st.warning("Invalid layout")
+            if int(candidate_index) == preferred_index:
+                st.info("Your preferred candidate")
+            button_label = (
+                "Selected as Preferred"
+                if int(candidate_index) == preferred_index
+                else "Select as Preferred"
+            )
+            if st.button(
+                button_label,
+                key=f"preferred_{run_id}_{int(candidate_index)}",
+                use_container_width=True,
+                disabled=(int(candidate_index) == preferred_index),
+            ):
+                _save_preferred_candidate(run_id, int(candidate_index))
+                st.rerun()
+
+    # Row 5 — DXF downloads.
+    st.markdown("**DXF files**")
+    cols = _row()
+    for col, cand in zip(cols, candidates):
+        ci = int(cand[0])
+        with col:
+            dxf = arts.get((ci, "dxf"))
+            if dxf:
+                st.download_button(
+                    f"Download Candidate {ci} DXF",
+                    data=dxf["content"],
+                    file_name=dxf["file_name"],
+                    mime=dxf["mime_type"] or "application/dxf",
+                    key=f"group_dxf_{run_id}_{ci}",
+                    on_click="ignore",
+                    use_container_width=True,
+                )
+            else:
+                st.caption(f"DXF is not available for Candidate {ci}.")
+
+    # Winner summary after the complete three-candidate comparison.
+    best_score = float(winner[1] or 0.0)
+    best_coverage = float(winner[3] or 0.0) * 100.0
+    best_cuts = int(winner[4] or 0)
+    best_waste = float(winner[5] or 0.0)
+    st.markdown(f"**Best Complete Fit for {target_name}: Candidate {winner_index}**")
+    st.info(
+        f"{_complete_fit_status_text(winner)} · Coverage {best_coverage:.2f}% · "
+        f"Cuts {best_cuts} · Waste {best_waste:.4g} · Score {best_score:.4f}"
+    )
+
+    # Optional heavy extras, loaded only on request.
+    if st.checkbox(
+        f"Show additional files for {target_name} (clean layout, score graph, per-piece cuts)",
+        key=f"cf_extra_{run_id}",
+    ):
+        extras = _get_saved_artifacts_bulk(
+            run_id, ("clean_layout", "score_curve", "contour")
+        )
+        for cand in candidates:
+            ci = int(cand[0])
+            with st.expander(f"Candidate {ci} additional files", expanded=False):
+                for artifact_type, label in (
+                    ("clean_layout", "Clean scrap layout"),
+                    ("score_curve", "Fitness score graph"),
+                    ("contour", "Detected contour"),
+                ):
+                    artifact = extras.get((ci, artifact_type))
+                    if artifact:
+                        st.markdown(f"**{label}**")
+                        if (artifact["mime_type"] or "").startswith("image/"):
+                            st.image(artifact["content"], use_container_width=True)
+                        st.download_button(
+                            f"Download {artifact['file_name']}",
+                            data=artifact["content"],
+                            file_name=artifact["file_name"],
+                            mime=artifact["mime_type"] or "application/octet-stream",
+                            key=f"group_extra_{run_id}_{ci}_{artifact_type}",
+                            on_click="ignore",
+                        )
+                with _results_connection() as conn:
+                    cut_files = conn.execute("""
+                        SELECT artifact_type, file_name, mime_type, content
+                          FROM gd_generation_artifacts
+                         WHERE run_id=? AND candidate_index=?
+                           AND artifact_type IN ('cut_diagram','cut_metadata','cut_dxf')
+                         ORDER BY artifact_type, file_name, artifact_id
+                    """, (run_id, ci)).fetchall()
+                if not cut_files:
+                    st.caption("No per-piece cut files were saved.")
+                for artifact_type, file_name, mime_type, content in cut_files:
+                    payload = bytes(content)
+                    if artifact_type == "cut_diagram" or (mime_type or "").startswith("image/"):
+                        st.image(payload, use_container_width=True)
+                    st.download_button(
+                        f"Download {file_name}",
+                        data=payload,
+                        file_name=file_name,
+                        mime=mime_type or "application/octet-stream",
+                        key=f"group_cut_{run_id}_{ci}_{file_name}",
+                        on_click="ignore",
+                    )
+    st.divider()
+
+
+def _render_saved_complete_fit_groups():
+    """Complete Fit results, in this order:
+
+    1. The object that was JUST generated: its three candidates (generated
+       image, placement, all scale layouts, DXF) in aligned columns.
+    2. The best Complete Fit among ALL generated objects: banner + ranking table.
+    3. That best object's full group.
+    4. Every remaining object, best to least best.
+    """
+    with _results_connection() as conn:
+        runs = conn.execute("""
+            SELECT run_id, created_at, COALESCE(target_name, 'Target') AS target_name
+              FROM gd_generation_runs
+             WHERE placement_mode='fit_boundary' AND status='complete'
+             ORDER BY created_at DESC
+        """).fetchall()
+
+        groups = []
+        for run_id, created_at, target_name in runs:
+            candidates = conn.execute("""
+                SELECT candidate_index, score, scale_factor, coverage, cuts,
+                       waste_area, target_area, valid_layout, perfect_complete_fit
+                  FROM gd_generation_targets
+                 WHERE run_id=?
+                 ORDER BY candidate_index
+            """, (run_id,)).fetchall()
+            if not candidates:
+                continue
+            winner = max(candidates, key=_complete_fit_candidate_rank)
+            groups.append({
+                "run_id": run_id,
+                "created_at": created_at,
+                "target_name": str(target_name or "Target"),
+                "candidates": candidates,
+                "winner": winner,
+            })
+
+    if not groups:
+        return
+
+    # Best object first; equal ranks keep newest first (stable sort).
+    ranked = sorted(
+        groups, key=lambda g: _complete_fit_candidate_rank(g["winner"]), reverse=True
+    )
+    overall = ranked[0]
+    overall_winner = overall["winner"]
+    active_run_id = st.session_state.get("active_generation_run_id")
+    active_group = next((g for g in groups if g["run_id"] == active_run_id), None)
+
+    st.divider()
+    st.header("Complete Fit Results")
+
+    # 1) The object that was just generated comes first.
+    if active_group is not None:
+        suffix = (
+            " — also the best Complete Fit among all objects"
+            if active_group is overall else ""
+        )
+        _render_complete_fit_group(
+            active_group, f"✅ Just generated: {active_group['target_name']}{suffix}"
+        )
+
+    # 2) Best among all generated objects: banner + ranking table.
+    st.header("Best Complete Fit among all generated objects")
+    st.success(
+        f"🏆 Best Complete Fit: {overall['target_name']} "
+        f"(Candidate {int(overall_winner[0])})"
+    )
+    st.info(
+        f"{_complete_fit_status_text(overall_winner)} · "
+        f"Coverage {float(overall_winner[3] or 0.0) * 100:.2f}% · "
+        f"Cuts {int(overall_winner[4] or 0)} · "
+        f"Waste {float(overall_winner[5] or 0.0):.4g} · "
+        f"Score {float(overall_winner[1] or 0.0):.4f}"
+    )
+    if not bool(overall_winner[8]):
+        st.caption(
+            "No generated object reached a strict perfect Complete Fit "
+            "(100% coverage, zero cuts, zero waste), so the best object is the "
+            "valid one with the highest coverage."
+        )
+    if len(ranked) > 1:
+        st.dataframe([{
+            "Rank": i + 1,
+            "Object": g["target_name"],
+            "Best candidate": int(g["winner"][0]),
+            "Coverage %": round(float(g["winner"][3] or 0.0) * 100, 2),
+            "Cuts": int(g["winner"][4] or 0),
+            "Score": round(float(g["winner"][1] or 0.0), 4),
+            "Generated": g["created_at"],
+        } for i, g in enumerate(ranked)], use_container_width=True, hide_index=True)
+
+    # 3) The best object's full group (skipped if it was already shown above).
+    if overall is not active_group:
+        _render_complete_fit_group(
+            overall, f"🏆 {overall['target_name']} — Best Complete Fit among all generated objects"
+        )
+
+    # 4) Everything else, best to least best.
+    for position, group in enumerate(ranked, start=1):
+        if group is overall or group is active_group:
+            continue
+        _render_complete_fit_group(group, f"#{position} · {group['target_name']}")
+
+
 # ---------------------------------------------------------------------------
 # Run
 # ---------------------------------------------------------------------------
@@ -1323,124 +2916,188 @@ if run_btn:
             f"Using generation prompt:\n\n"
             f"{generation_prompt}"
         )
-    results = run_pipeline(
-        mode,
-        generation_prompt,
-        uploaded_file,
-        steps,
-        scale_min,
-        scale_max,
-        scale_step
-    )
-    st.session_state["pipeline_results"] = results
+    try:
+        results = run_pipeline(
+            mode,
+            generation_prompt,
+            uploaded_file,
+            steps,
+            scale_min,
+            scale_max,
+            scale_step
+        )
+        st.session_state["pipeline_results"] = results
+    except Exception as exc:
+        failed_run_id = st.session_state.get("active_generation_run_id")
+        if failed_run_id:
+            try:
+                _finish_saved_run(failed_run_id, "failed", str(exc))
+            except Exception as db_exc:
+                print(f"Could not mark generation run as failed: {db_exc}")
+        st.error(f"Pipeline failed: {exc}")
+        raise
 # Restore results after Streamlit reruns
 results = st.session_state.get("pipeline_results", None)
 if results:
-    for idx, result in enumerate(results):
-        best = result[0]
-        coverage = best.layout.coverage_ratio * 100
-        score = best.score
-        cuts = best.layout.total_cuts
-        scale = best.scale_factor * 100
-        st.success(
-            f"Candidate {idx + 1} | "
-            f"Coverage: **{coverage:.1f}%** | "
-            f"Score: **{score:.4f}** | "
-            f"Best Scale: **{scale:.0f}%** | "
-            f"Cuts: **{cuts}**"
-        )
-        candidate_dxf = BASE_DIR / f"best_layout_{idx + 1}.dxf"
-        if candidate_dxf.exists():
-            st.download_button(
-                f"Download Candidate {idx + 1} DXF",
-                data=candidate_dxf.read_bytes(),
-                file_name=candidate_dxf.name,
-                mime="application/dxf",
-                key=f"candidate_dxf_{idx + 1}",
-                on_click="ignore",
+    active_run_id = st.session_state.get("active_generation_run_id")
+    active_mode = None
+    if active_run_id:
+        with _results_connection() as conn:
+            mode_row = conn.execute(
+                "SELECT placement_mode FROM gd_generation_runs WHERE run_id=?",
+                (active_run_id,),
+            ).fetchone()
+            active_mode = mode_row[0] if mode_row else None
+
+    # Selected (preferred) candidates of the CURRENT placement mode only are
+    # shown first, above the results.
+    _render_preferred_candidates_summary(active_mode)
+
+    if active_mode == "fit_boundary":
+        _render_saved_complete_fit_groups()
+    else:
+        # Preserve the existing Candidate/DXF output for Large Fit and Near Fit.
+        for idx, result in enumerate(results):
+            best = result[0]
+            coverage = best.layout.coverage_ratio * 100
+            score = best.score
+            cuts = best.layout.total_cuts
+            scale = best.scale_factor * 100
+            st.success(
+                f"Candidate {idx + 1} | "
+                f"Coverage: **{coverage:.1f}%** | "
+                f"Score: **{score:.4f}** | "
+                f"Best Scale: **{scale:.0f}%** | "
+                f"Cuts: **{cuts}**"
             )
+            preferred_index = _get_preferred_candidate(active_run_id)
+            if preferred_index == idx + 1:
+                st.info("Your preferred candidate")
+            if st.button(
+                "Selected as Preferred" if preferred_index == idx + 1 else "Select as Preferred",
+                key=f"preferred_{active_run_id}_{idx + 1}",
+                disabled=(preferred_index == idx + 1),
+            ):
+                _save_preferred_candidate(active_run_id, idx + 1)
+                st.rerun()
+            saved_dxf = _get_saved_artifact(active_run_id, idx + 1, "dxf")
+            candidate_dxf = BASE_DIR / f"best_layout_{idx + 1}.dxf"
+            if saved_dxf is not None:
+                st.download_button(
+                    f"Download Candidate {idx + 1} DXF",
+                    data=saved_dxf["content"],
+                    file_name=saved_dxf["file_name"],
+                    mime=saved_dxf["mime_type"] or "application/dxf",
+                    key=f"candidate_dxf_{idx + 1}",
+                    on_click="ignore",
+                )
+            elif candidate_dxf.exists():
+                st.download_button(
+                    f"Download Candidate {idx + 1} DXF",
+                    data=candidate_dxf.read_bytes(),
+                    file_name=candidate_dxf.name,
+                    mime="application/dxf",
+                    key=f"candidate_dxf_{idx + 1}",
+                    on_click="ignore",
+                )
 else:
     if run_btn:
         st.warning("No valid candidate result was produced.")
 # ---------------------------------------------------------------------------
 # Outputs
 # ---------------------------------------------------------------------------
-raw_images = sorted(BASE_DIR.glob("generated_raw_*.png"))
-sil_images = sorted(BASE_DIR.glob("silhouette_*.png"))
-cont_images = sorted(BASE_DIR.glob("contour_debug_*.png"))
-layout_images = sorted(BASE_DIR.glob("output_layout_*.png"))
-all_scale_images = sorted(BASE_DIR.glob("all_scales_layout_*.png"))
-top3_clean_images = sorted(BASE_DIR.glob("top3_clean_layout_*_*.png"))
-clean_layout_images = sorted(BASE_DIR.glob("clean_layout_*.png"))
-score_images = sorted(BASE_DIR.glob("score_curve_*.png"))
-for i in range(len(sil_images)):
-    st.divider()
-    st.subheader(f"Candidate {i+1}")
-    cols = st.columns(3)
-    if i < len(raw_images):
-        with cols[0]:
-            st.markdown("**Generated image**")
-            st.image(str(raw_images[i]))
-    with cols[1]:
-        st.markdown("**Silhouette**")
-        st.image(str(sil_images[i]))
-    if i < len(cont_images):
-        with cols[2]:
-            st.markdown("**Contour**")
-            st.image(str(cont_images[i]))
-# ---------------------------------------------------------------------------
-# Top-3 scale results and side-by-side clean layout display
-# ---------------------------------------------------------------------------
-for i, img in enumerate(all_scale_images):
-    st.divider()
-    st.subheader(f"Top 3 Scale Layouts {i+1}")
-    st.image(str(img), width=1120)
-    # Get the 3 individual scale clean layout images for this candidate
-    candidate_clean = sorted(
-        BASE_DIR.glob(f"top3_clean_layout_{i+1}_*.png")
-    )
-    if candidate_clean:
-        st.markdown(f"**Top 3 Scale Layouts {i+1} — Scrap Pieces Only**")
-        cols = st.columns(len(candidate_clean))
-        for rank, (col, clean_img) in enumerate(zip(cols, candidate_clean), start=1):
-            with col:
-                st.image(str(clean_img), width="stretch")
-# ---------------------------------------------------------------------------
-# Existing winning-layout outputs and clean winning layouts (with reduced size and ordered sequentially)
-# ---------------------------------------------------------------------------
-for i in range(max(len(layout_images), len(clean_layout_images))):
-    st.divider()
-    if i < len(layout_images):
-        st.subheader(f"Layout {i+1}")
-        st.image(str(layout_images[i]), width=1100)
-    if i < len(clean_layout_images):
-        st.subheader(f"Clean Layout {i+1} — Scrap Pieces Only")
-        st.image(str(clean_layout_images[i]), width=320)
-for i, img in enumerate(score_images):
-    st.subheader(f"Score Curve {i+1}")
-    st.image(str(img))
-# ---------------------------------------------------------------------------
-# Per-piece cut diagrams (separate expandable section)
-# ---------------------------------------------------------------------------
-for i in range(1, len(sil_images) + 1):
-    cuts_dir = BASE_DIR / f"cuts_output_{i}"
-    if not cuts_dir.exists():
-        continue
-    cut_pngs = sorted(cuts_dir.glob("*.png"))
-    if not cut_pngs:
-        continue
-    st.divider()
-    st.subheader(f"Candidate {i} Cut Diagrams")
-    for png in cut_pngs:
-        piece_id = png.stem
-        json_path = png.with_suffix(".json")
-        with st.expander(piece_id):
-            st.image(str(png))
-            if json_path.exists():
-                st.download_button(
-                    "Download JSON",
-                    data=json_path.read_bytes(),
-                    file_name=json_path.name,
-                    mime="application/json",
-                    key=f"{i}_{piece_id}"
-                )
+_active_complete_fit = False
+_active_run_id_for_outputs = st.session_state.get("active_generation_run_id")
+if _active_run_id_for_outputs:
+    with _results_connection() as conn:
+        _active_mode_row = conn.execute(
+            "SELECT placement_mode FROM gd_generation_runs WHERE run_id=?",
+            (_active_run_id_for_outputs,),
+        ).fetchone()
+        _active_complete_fit = bool(_active_mode_row and _active_mode_row[0] == "fit_boundary")
+
+if not _active_complete_fit:
+    raw_images = sorted(BASE_DIR.glob("generated_raw_*.png"))
+    sil_images = sorted(BASE_DIR.glob("silhouette_*.png"))
+    cont_images = sorted(BASE_DIR.glob("contour_debug_*.png"))
+    layout_images = sorted(BASE_DIR.glob("output_layout_*.png"))
+    all_scale_images = sorted(BASE_DIR.glob("all_scales_layout_*.png"))
+    top3_clean_images = sorted(BASE_DIR.glob("top3_clean_layout_*_*.png"))
+    clean_layout_images = sorted(BASE_DIR.glob("clean_layout_*.png"))
+    score_images = sorted(BASE_DIR.glob("score_curve_*.png"))
+
+    for i in range(len(sil_images)):
+        st.divider()
+        st.subheader(f"Candidate {i+1}")
+        cols = st.columns(3)
+        if i < len(raw_images):
+            with cols[0]:
+                st.markdown("**Generated image**")
+                st.image(str(raw_images[i]))
+        with cols[1]:
+            st.markdown("**Silhouette**")
+            st.image(str(sil_images[i]))
+        if i < len(cont_images):
+            with cols[2]:
+                st.markdown("**Contour**")
+                st.image(str(cont_images[i]))
+    # ---------------------------------------------------------------------------
+    # Top-3 scale results and side-by-side clean layout display
+    # ---------------------------------------------------------------------------
+    for i, img in enumerate(all_scale_images):
+        st.divider()
+        st.subheader(f"Top 3 Scale Layouts {i+1}")
+        st.image(str(img), width=1120)
+        # Get the 3 individual scale clean layout images for this candidate
+        candidate_clean = sorted(
+            BASE_DIR.glob(f"top3_clean_layout_{i+1}_*.png")
+        )
+        if candidate_clean:
+            st.markdown(f"**Top 3 Scale Layouts {i+1} — Scrap Pieces Only**")
+            cols = st.columns(len(candidate_clean))
+            for rank, (col, clean_img) in enumerate(zip(cols, candidate_clean), start=1):
+                with col:
+                    st.image(str(clean_img), width="stretch")
+    # ---------------------------------------------------------------------------
+    # Existing winning-layout outputs and clean winning layouts (with reduced size and ordered sequentially)
+    # ---------------------------------------------------------------------------
+    for i in range(max(len(layout_images), len(clean_layout_images))):
+        st.divider()
+        if i < len(layout_images):
+            st.subheader(f"Layout {i+1}")
+            st.image(str(layout_images[i]), width=1100)
+        if i < len(clean_layout_images):
+            st.subheader(f"Clean Layout {i+1} — Scrap Pieces Only")
+            st.image(str(clean_layout_images[i]), width=320)
+    for i, img in enumerate(score_images):
+        st.subheader(f"Score Curve {i+1}")
+        st.image(str(img))
+    # ---------------------------------------------------------------------------
+    # Per-piece cut diagrams (separate expandable section)
+    # ---------------------------------------------------------------------------
+    for i in range(1, len(sil_images) + 1):
+        cuts_dir = BASE_DIR / f"cuts_output_{i}"
+        if not cuts_dir.exists():
+            continue
+        cut_pngs = sorted(cuts_dir.glob("*.png"))
+        if not cut_pngs:
+            continue
+        st.divider()
+        st.subheader(f"Candidate {i} Cut Diagrams")
+        for png in cut_pngs:
+            piece_id = png.stem
+            json_path = png.with_suffix(".json")
+            with st.expander(piece_id):
+                st.image(str(png))
+                if json_path.exists():
+                    st.download_button(
+                        "Download JSON",
+                        data=json_path.read_bytes(),
+                        file_name=json_path.name,
+                        mime="application/json",
+                        key=f"{i}_{piece_id}"
+                    )
+
+    # Generation history is intentionally not rendered in the Streamlit UI.
+    # Saved metadata, placements, images, and DXF/cut artifacts remain in SQLite.
+    # Mode-specific views and get_best_saved_complete_fit() support future MCP queries.

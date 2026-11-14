@@ -1,127 +1,14 @@
 {
   "piece_id": "scrap_database_scrap_2",
-  "rotation_degrees": 180,
-  "position_dx": 209.122,
-  "position_dy": 164.658,
-  "covered_area_world": 11037.433,
-  "covered_area_cm2": 12.2638,
-  "waste_area_world": 4909.532,
-  "waste_area_cm2": 5.455,
-  "num_cuts": 4,
-  "total_cut_length_world": 346.872,
-  "total_cut_length_cm": 11.5624,
-  "cuts": [
-    {
-      "cut_index": 0,
-      "length_world": 20.1298,
-      "length_cm": 0.671,
-      "is_straight": false,
-      "num_vertices": 4,
-      "coordinates_world": [
-        [
-          294.853,
-          262.536
-        ],
-        [
-          296.199,
-          262.281
-        ],
-        [
-          297.368,
-          278.655
-        ],
-        [
-          295.401,
-          279.93
-        ]
-      ]
-    },
-    {
-      "cut_index": 1,
-      "length_world": 28.0469,
-      "length_cm": 0.9349,
-      "is_straight": false,
-      "num_vertices": 3,
-      "coordinates_world": [
-        [
-          295.533,
-          284.104
-        ],
-        [
-          299.123,
-          282.164
-        ],
-        [
-          304.384,
-          305.545
-        ]
-      ]
-    },
-    {
-      "cut_index": 2,
-      "length_world": 80.6086,
-      "length_cm": 2.687,
-      "is_straight": false,
-      "num_vertices": 4,
-      "coordinates_world": [
-        [
-          305.695,
-          305.527
-        ],
-        [
-          302.047,
-          283.918
-        ],
-        [
-          316.082,
-          271.053
-        ],
-        [
-          336.382,
-          305.116
-        ]
-      ]
-    },
-    {
-      "cut_index": 3,
-      "length_world": 218.0863,
-      "length_cm": 7.2695,
-      "is_straight": false,
-      "num_vertices": 8,
-      "coordinates_world": [
-        [
-          395.409,
-          304.326
-        ],
-        [
-          384.503,
-          265.789
-        ],
-        [
-          405.556,
-          231.871
-        ],
-        [
-          391.52,
-          194.444
-        ],
-        [
-          373.977,
-          182.749
-        ],
-        [
-          343.567,
-          200.877
-        ],
-        [
-          325.439,
-          192.105
-        ],
-        [
-          315.396,
-          173.077
-        ]
-      ]
-    }
-  ]
+  "rotation_degrees": 198.9,
+  "position_dx": 191.149,
+  "position_dy": 128.354,
+  "covered_area_world": 16812.707,
+  "covered_area_cm2": 18.6808,
+  "waste_area_world": 0.0,
+  "waste_area_cm2": 0.0,
+  "num_cuts": 0,
+  "total_cut_length_world": 0,
+  "total_cut_length_cm": 0.0,
+  "cuts": []
 }
