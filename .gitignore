@@ -21,3 +21,4 @@ score_curve.png
 *.bin
 *.ckpt
 models/
+generative_design_results.db
