@@ -1,0 +1,1 @@
+generative_design_results_new.db filter=lfs diff=lfs merge=lfs -text
