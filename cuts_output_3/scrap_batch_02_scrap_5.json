@@ -1,34 +1,92 @@
 {
   "piece_id": "scrap_batch_02_scrap_5",
-  "rotation_degrees": 270,
-  "position_dx": 199.818,
-  "position_dy": 248.997,
-  "covered_area_world": 110.181,
-  "covered_area_cm2": 0.1224,
-  "waste_area_world": 15994.286,
-  "waste_area_cm2": 17.7714,
-  "num_cuts": 1,
-  "total_cut_length_world": 34.402,
-  "total_cut_length_cm": 1.1467,
+  "rotation_degrees": 315,
+  "position_dx": 187.636,
+  "position_dy": 148.117,
+  "covered_area_world": 8550.372,
+  "covered_area_cm2": 9.5004,
+  "waste_area_world": 3864.382,
+  "waste_area_cm2": 4.2938,
+  "num_cuts": 3,
+  "total_cut_length_world": 307.81,
+  "total_cut_length_cm": 10.2603,
   "cuts": [
     {
       "cut_index": 0,
-      "length_world": 34.4018,
-      "length_cm": 1.1467,
+      "length_world": 107.0585,
+      "length_cm": 3.5686,
+      "is_straight": false,
+      "num_vertices": 5,
+      "coordinates_world": [
+        [
+          401.085,
+          272.618
+        ],
+        [
+          379.775,
+          257.865
+        ],
+        [
+          388.202,
+          220.787
+        ],
+        [
+          368.539,
+          190.449
+        ],
+        [
+          371.428,
+          184.113
+        ]
+      ]
+    },
+    {
+      "cut_index": 1,
+      "length_world": 134.9545,
+      "length_cm": 4.4985,
+      "is_straight": false,
+      "num_vertices": 5,
+      "coordinates_world": [
+        [
+          347.44,
+          180.296
+        ],
+        [
+          334.27,
+          189.888
+        ],
+        [
+          310.112,
+          242.135
+        ],
+        [
+          301.124,
+          207.303
+        ],
+        [
+          295.029,
+          231.681
+        ]
+      ]
+    },
+    {
+      "cut_index": 2,
+      "length_world": 65.7965,
+      "length_cm": 2.1932,
       "is_straight": false,
       "num_vertices": 3,
       "coordinates_world": [
         [
-          289.277,
-          344.872
+          399.551,
+          346.277
         ],
         [
-          307.736,
+          412.36,
           350.0
         ],
         [
-          301.176,
-          336.24
+          405.153,
+          298.04
         ]
       ]
     }

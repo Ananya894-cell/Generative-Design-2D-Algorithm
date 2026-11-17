@@ -1,46 +1,72 @@
 {
   "piece_id": "scrap_batch_01_scrap_1",
-  "rotation_degrees": 225,
-  "position_dx": -210.299,
-  "position_dy": 266.217,
-  "covered_area_world": 2342.788,
-  "covered_area_cm2": 2.6031,
-  "waste_area_world": 3308.697,
-  "waste_area_cm2": 3.6763,
-  "num_cuts": 1,
-  "total_cut_length_world": 168.974,
-  "total_cut_length_cm": 5.6325,
+  "rotation_degrees": 105.0,
+  "position_dx": -87.346,
+  "position_dy": 307.843,
+  "covered_area_world": 4543.263,
+  "covered_area_cm2": 5.0481,
+  "waste_area_world": 701.078,
+  "waste_area_cm2": 0.779,
+  "num_cuts": 3,
+  "total_cut_length_world": 130.353,
+  "total_cut_length_cm": 4.3451,
   "cuts": [
     {
       "cut_index": 0,
-      "length_world": 168.9743,
-      "length_cm": 5.6325,
+      "length_world": 69.3004,
+      "length_cm": 2.31,
       "is_straight": false,
-      "num_vertices": 6,
+      "num_vertices": 3,
       "coordinates_world": [
         [
-          284.263,
-          289.316
+          404.514,
+          374.281
         ],
         [
-          299.531,
-          285.681
+          441.102,
+          378.614
         ],
         [
-          309.39,
-          319.953
+          473.334,
+          382.431
+        ]
+      ]
+    },
+    {
+      "cut_index": 1,
+      "length_world": 57.4528,
+      "length_cm": 1.9151,
+      "is_straight": false,
+      "num_vertices": 3,
+      "coordinates_world": [
+        [
+          477.559,
+          369.548
         ],
         [
-          300.939,
-          285.211
+          469.653,
+          325.28
         ],
         [
-          308.92,
-          275.822
+          467.459,
+          312.99
+        ]
+      ]
+    },
+    {
+      "cut_index": 2,
+      "length_world": 3.5993,
+      "length_cm": 0.12,
+      "is_straight": true,
+      "num_vertices": 2,
+      "coordinates_world": [
+        [
+          399.476,
+          371.183
         ],
         [
-          355.167,
-          327.755
+          402.163,
+          373.578
         ]
       ]
     }
