@@ -1,6 +1,7 @@
 import os
 import sys
 import tempfile
+import shutil
 import hashlib
 from io import BytesIO
 import importlib.util
@@ -988,7 +989,25 @@ def _reconcile_finished_saved_runs():
              WHERE status='running'
         """).fetchall()
         for run_id, input_mode in running:
-            expected = 1 if input_mode == "Existing image" else 3
+            if input_mode == "Existing image":
+                expected = 1
+            else:
+                # Read the requested image count from the existing parameter
+                # snapshot. Older runs without this parameter retain the
+                # historical default of three candidates.
+                count_row = conn.execute(
+                    """SELECT value_json
+                         FROM gd_generation_parameters
+                        WHERE run_id=? AND candidate_index IS NULL
+                          AND phase='run_configuration'
+                          AND parameter_name='num_images'
+                        ORDER BY parameter_id DESC LIMIT 1""",
+                    (run_id,),
+                ).fetchone()
+                try:
+                    expected = max(1, min(10, int(json.loads(count_row[0])))) if count_row else 3
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    expected = 3
             candidates = conn.execute("""
                 SELECT t.candidate_index,
                        SUM(CASE WHEN a.artifact_type='winning_layout' THEN 1 ELSE 0 END)
@@ -1976,6 +1995,7 @@ with st.sidebar:
                     ["Existing image", "SDXL-Turbo"],)
     uploaded_file = None
     steps = 2
+    num_images = 1
     prompt = ""
     image_backend = "offline"
     if mode == "Existing image":
@@ -2003,6 +2023,15 @@ with st.sidebar:
             "Text prompt",
             key="generation_text_prompt",
             placeholder="The AI-generated prompt will appear here..."
+        )
+        num_images = st.slider(
+            "Number of images to generate",
+            min_value=1,
+            max_value=10,
+            value=3,
+            step=1,
+            key="generation_image_count",
+            help="Choose how many fresh image candidates to generate for this run.",
         )
         if image_backend == "offline":
             steps = st.slider(
@@ -2131,9 +2160,36 @@ if user_message:
     except Exception as e:
         st.error(f"Conversational AI error: {e}")
 # ---------------------------------------------------------------------------
+# Remove only per-candidate files from the previous run.
+# SQLite history is stored separately and is deliberately not touched here.
+# ---------------------------------------------------------------------------
+def _clear_previous_candidate_outputs():
+    """Clear generated candidate files so a smaller new run leaves no stale extras."""
+    file_patterns = (
+        re.compile(r"^(?:generated_raw|silhouette|contour_debug|output_layout|"
+                   r"all_scales_layout|clean_layout|score_curve)_\d+\.png$"),
+        re.compile(r"^top3_clean_layout_\d+_\d+\.png$"),
+        re.compile(r"^best_layout_\d+\.dxf$"),
+    )
+
+    for path in BASE_DIR.iterdir():
+        if not path.is_file():
+            continue
+        if any(pattern.fullmatch(path.name) for pattern in file_patterns):
+            path.unlink()
+
+    # These folders contain only per-candidate cut diagrams and JSON exports
+    # produced by this pipeline (cuts_output_1, cuts_output_2, ...).
+    cuts_dir_pattern = re.compile(r"^cuts_output_\d+$")
+    for path in BASE_DIR.iterdir():
+        if path.is_dir() and not path.is_symlink() and cuts_dir_pattern.fullmatch(path.name):
+            shutil.rmtree(path)
+
+
+# ---------------------------------------------------------------------------
 # Pipeline
 # ---------------------------------------------------------------------------
-def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale_step):
+def run_pipeline(mode, prompt, uploaded_file, steps, num_images, scale_min, scale_max, scale_step):
     status = st.status("Running pipeline…", expanded=True)
     run_id = str(uuid.uuid4())
     st.session_state["active_generation_run_id"] = run_id
@@ -2154,6 +2210,7 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
         "placement_mode": placement_mode,
         "placement_mode_label": placement_mode_label,
         "inference_steps": steps,
+        "num_images": int(num_images) if mode == "SDXL-Turbo" else 1,
         "selected_scrap_ids": st.session_state.get("selected_scrap_ids", []),
         "full_puzzle_coverage_threshold": FULL_PUZZLE_COVERAGE,
         "contour_extraction": {"epsilon_factor": 0.008, "min_area_ratio": 0.015},
@@ -2170,6 +2227,16 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
             _finish_saved_run(run_id, "failed", "No valid ScrapWMS scrap polygons")
             return None
         st.info(f"Loaded {len(wms_inventory)} valid ScrapWMS scrap pieces.")
+    # Remove stale candidate outputs from the previous run. Saved SQLite
+    # artifacts/history are independent and are not modified by this cleanup.
+    try:
+        _clear_previous_candidate_outputs()
+    except OSError as exc:
+        message = f"Could not clear previous generated output files: {exc}"
+        st.error(message)
+        _finish_saved_run(run_id, "failed", message)
+        return None
+
     # ── Phase 1 ──────────────────────────────────────────────────────────
     status.write("Phase 1 — silhouette extraction…")
     if mode == "Existing image":
@@ -2196,7 +2263,10 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
         # silhouette masks as the offline path below.
         status.write("Phase 1 — generating images online (FLUX)…")
         try:
-            silhouettes = FluxOnlineGenerator(output_size=(512, 512)).generate(
+            silhouettes = FluxOnlineGenerator(
+                output_size=(512, 512),
+                num_candidates=int(num_images),
+            ).generate(
                 prompt=prompt,
                 output_path=str(BASE_DIR / "silhouette"),
                 raw_output_path=str(BASE_DIR / "generated_raw")
@@ -2220,13 +2290,15 @@ def run_pipeline(mode, prompt, uploaded_file, steps, scale_min, scale_max, scale
                     silhouettes = gen.generate(
                         prompt=prompt,
                         output_path=str(BASE_DIR / "silhouette"),
-                        raw_output_path=str(BASE_DIR / "generated_raw")
+                        raw_output_path=str(BASE_DIR / "generated_raw"),
+                        num_images=int(num_images),
                     )
             else:
                 silhouettes = gen.generate(
                     prompt=prompt,
                     output_path=str(BASE_DIR / "silhouette"),
-                    raw_output_path=str(BASE_DIR / "generated_raw")
+                    raw_output_path=str(BASE_DIR / "generated_raw"),
+                    num_images=int(num_images),
                 )
     if mode == "Existing image":
         silhouettes = [silhouette]
@@ -2922,6 +2994,7 @@ if run_btn:
             generation_prompt,
             uploaded_file,
             steps,
+            num_images,
             scale_min,
             scale_max,
             scale_step

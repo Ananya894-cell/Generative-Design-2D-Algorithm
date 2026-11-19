@@ -378,6 +378,7 @@ class SDXLTurboGenerator:
         prompt: str,
         output_path: Optional[str] = None,
         raw_output_path: Optional[str] = "generated_raw.png",
+        num_images: int = 3,
     ) -> np.ndarray:
         """
         Generate and return a binary silhouette mask (0=foreground, 255=background).
@@ -385,7 +386,8 @@ class SDXLTurboGenerator:
         and the transparent RGBA silhouette to `output_path`.
         """
         self._ensure_pipeline()
-        pil_images = self._generate_image(prompt)
+        requested_images = max(1, min(10, int(num_images)))
+        pil_images = self._generate_image(prompt, num_images=requested_images)
         import os
         import tempfile
 
@@ -456,8 +458,9 @@ class SDXLTurboGenerator:
 
     # ------------------------------------------------------------------
     def _generate_image(self, prompt: str, num_images: int = 3):
-        """Run SDXL-Turbo and return multiple PIL Images."""
+        """Run SDXL-Turbo once as a batch and return the requested PIL Images."""
 
+        num_images = max(1, min(10, int(num_images)))
         w, h = self.output_size
         full_prompt = self.SILHOUETTE_TEMPLATE.format(subject=prompt)
 

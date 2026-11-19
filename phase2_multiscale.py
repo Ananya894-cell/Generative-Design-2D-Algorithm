@@ -33,6 +33,7 @@ WINNER SELECTION:
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Tuple
 
 import numpy as np
@@ -193,23 +194,32 @@ class MultiScaleOptimizer:
         self.all_results = []
 
         # ------------------------------------------------------------------
-        # Evaluate every scale exactly as before.
+        # Evaluate independent scales concurrently. Each task creates its own
+        # Phase-3 engine and all results are collected in the original scale
+        # order, so the scoring and tie-breaking order remain unchanged.
+        # A conservative worker cap avoids launching every heavy raster search
+        # at once, especially on CPU-only machines.
         # ------------------------------------------------------------------
 
-        for scale in scales:
-
-            result = self._evaluate_scale(
-                base_polygon,
-                float(scale),
+        max_workers = min(4, len(scales))
+        with ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="gd-scale",
+        ) as executor:
+            evaluated_results = list(
+                executor.map(
+                    self._evaluate_scale,
+                    [base_polygon] * len(scales),
+                    [float(scale) for scale in scales],
+                )
             )
 
+        for scale, result in zip(scales, evaluated_results):
             self.all_results.append(result)
 
             # --------------------------------------------------------------
             # Compute actual cut count and true waste percentage.
-            #
-            # These values are still logged for information.
-            # They are NOT used to choose a higher/lower coverage winner.
+            # These values are informational and do not affect winner choice.
             # --------------------------------------------------------------
 
             total_cuts = sum(
@@ -225,11 +235,7 @@ class MultiScaleOptimizer:
             total_waste_area = result.layout.total_waste_area
 
             waste_pct = (
-                (
-                    100.0
-                    * total_waste_area
-                    / total_scrap_used
-                )
+                100.0 * total_waste_area / total_scrap_used
                 if total_scrap_used > 0
                 else 0.0
             )

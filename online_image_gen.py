@@ -20,9 +20,21 @@ FLUX tends to add branches/leaves around a subject and to crop long parts
   2. Every picture is checked with assess_plain_background_subject()
      (phase1_vision).  A picture where something touches the edge or where
      extra objects surround the subject is thrown away and generated again
-     with a new seed (at most MAX_RETRY_ROUNDS extra rounds; only the missing
-     candidates are requested again, so a clean first batch costs nothing
-     extra).  If still not clean, the cleanest pictures are used.
+     (at most MAX_RETRY_ROUNDS extra rounds; only the missing candidates are
+     requested again, so a clean first batch costs nothing extra).  If still
+     not clean, the cleanest pictures are used.
+
+Reliability notes (what was changed to fix the HTTP 400 / HTTP 502 errors)
+-------------------------------------------------------------------------
+  * The flux-1-schnell endpoint does NOT accept a "seed" field.  Sending it
+    gave "HTTP 400: Additional or unevaluated properties (/seed)", which
+    wasted a request and used up one of the retry attempts on every image.
+    The seed is no longer sent (the model already returns a different picture
+    on every call), so every attempt is now a real attempt.
+  * "HTTP 502: could not route request to AI model" is a temporary problem
+    on Cloudflare's side.  It is now retried up to MAX_ATTEMPTS times with a
+    growing, slightly randomised pause, and if it still fails the error text
+    says clearly that the service is temporarily unavailable.
 """
 
 from __future__ import annotations
@@ -54,6 +66,11 @@ logger = logging.getLogger(__name__)
 
 MODEL = "@cf/black-forest-labs/flux-1-schnell"
 MAX_PROMPT_CHARS = 2000
+
+# Attempts per picture for temporary problems (network errors, HTTP 429 and
+# HTTP 5xx such as 502).  The first attempt is made immediately; a successful
+# request therefore costs exactly the same time as before.
+MAX_ATTEMPTS = 5
 
 # Extra generation rounds allowed to replace unusable pictures.  Each round
 # only requests the candidates that are still missing.  0 = never regenerate.
@@ -111,13 +128,24 @@ def _decode_image(resp: requests.Response, size: Optional[Tuple[int, int]]) -> I
     return img
 
 
+def _pause_before_retry(attempt: int) -> None:
+    """Growing pause (about 1s, 2s, 3s, 4s) with a little random jitter so the
+    parallel requests do not all hit Cloudflare again at the same instant."""
+    time.sleep(1.0 * attempt + random.uniform(0.0, 0.6))
+
+
 def generate_flux_online(
     prompt: str,
     steps: int = 4,
     seed: Optional[int] = None,
     size: Optional[Tuple[int, int]] = (512, 512),
 ) -> Image.Image:
-    """One FLUX image from Cloudflare. Returns a PIL RGB image."""
+    """One FLUX image from Cloudflare. Returns a PIL RGB image.
+
+    `seed` is accepted only so existing callers keep working.  It is NOT sent:
+    the flux-1-schnell endpoint rejects it with HTTP 400, and the model already
+    produces a different picture on every request.
+    """
     account_id, token = _credentials()
     url = (
         f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
@@ -128,19 +156,18 @@ def generate_flux_online(
         "prompt": str(prompt)[:MAX_PROMPT_CHARS],
         "steps": int(max(1, min(8, steps))),
     }
-    if seed is not None:
-        payload["seed"] = int(seed)
 
     last_error: Exception = FluxOnlineError("Online image generation failed.")
 
-    for attempt in range(1, 4):
+    for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
             resp = _session.post(url, headers=headers, json=payload, timeout=(5, 90))
         except requests.exceptions.RequestException as exc:
             last_error = FluxOnlineError(
                 f"Could not reach Cloudflare ({exc}). Check your internet connection."
             )
-            time.sleep(0.8 * attempt)
+            if attempt < MAX_ATTEMPTS:
+                _pause_before_retry(attempt)
             continue
 
         if resp.ok:
@@ -148,12 +175,6 @@ def generate_flux_online(
 
         message = _error_text(resp)
         logger.warning("Cloudflare HTTP %s: %s", resp.status_code, message)
-
-        # If the API rejects the seed, retry the same request without it.
-        if resp.status_code == 400 and "seed" in payload:
-            payload.pop("seed")
-            last_error = FluxOnlineError(f"HTTP 400: {message}")
-            continue
 
         if resp.status_code in (401, 403):
             raise FluxOnlineError(
@@ -167,11 +188,20 @@ def generate_flux_online(
                 "It resets daily at 00:00 UTC. Use Offline mode meanwhile."
             )
 
+        # Temporary problems on Cloudflare's side (e.g. 502 "could not route
+        # request to AI model") or rate limiting: wait a little and try again.
         if resp.status_code == 429 or resp.status_code >= 500:
-            last_error = FluxOnlineError(f"HTTP {resp.status_code}: {message}")
-            time.sleep(1.0 * attempt)
+            last_error = FluxOnlineError(
+                f"Cloudflare's FLUX service is temporarily unavailable "
+                f"(HTTP {resp.status_code}: {message}). This is a problem on "
+                f"Cloudflare's side, not in your setup. Please try again in a "
+                f"few minutes, or switch to Offline (SDXL-Turbo)."
+            )
+            if attempt < MAX_ATTEMPTS:
+                _pause_before_retry(attempt)
             continue
 
+        # Any other 4xx (bad request) will not get better by retrying.
         raise FluxOnlineError(f"HTTP {resp.status_code}: {message}")
 
     raise last_error
@@ -212,7 +242,7 @@ class FluxOnlineGenerator:
 
     # ------------------------------------------------------------------
     def _request_batch(self, full_prompt: str, count: int) -> list:
-        """Request `count` pictures at the same time (new random seeds)."""
+        """Request `count` pictures at the same time."""
         seeds = random.sample(range(1, 2**31 - 1), count)
 
         def _one(seed):

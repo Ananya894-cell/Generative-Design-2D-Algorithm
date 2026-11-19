@@ -1,59 +1,83 @@
 {
   "piece_id": "scrap_database_scrap_3",
-  "rotation_degrees": 225,
-  "position_dx": -106.969,
-  "position_dy": 165.093,
-  "covered_area_world": 679.146,
-  "covered_area_cm2": 0.7546,
-  "waste_area_world": 8033.027,
-  "waste_area_cm2": 8.9256,
+  "rotation_degrees": 45,
+  "position_dx": -193.809,
+  "position_dy": 321.316,
+  "covered_area_world": 1678.525,
+  "covered_area_cm2": 1.865,
+  "waste_area_world": 7033.649,
+  "waste_area_cm2": 7.8152,
   "num_cuts": 2,
-  "total_cut_length_world": 114.697,
-  "total_cut_length_cm": 3.8232,
+  "total_cut_length_world": 268.287,
+  "total_cut_length_cm": 8.9429,
   "cuts": [
     {
       "cut_index": 0,
-      "length_world": 10.1248,
-      "length_cm": 0.3375,
-      "is_straight": true,
-      "num_vertices": 2,
+      "length_world": 207.2194,
+      "length_cm": 6.9073,
+      "is_straight": false,
+      "num_vertices": 10,
       "coordinates_world": [
         [
-          336.106,
-          169.292
+          257.203,
+          339.831
         ],
         [
-          329.101,
-          176.602
+          246.61,
+          325.847
+        ],
+        [
+          263.136,
+          304.661
+        ],
+        [
+          263.136,
+          323.305
+        ],
+        [
+          277.966,
+          314.831
+        ],
+        [
+          270.763,
+          330.508
+        ],
+        [
+          288.983,
+          321.186
+        ],
+        [
+          288.559,
+          350.0
+        ],
+        [
+          300.847,
+          334.322
+        ],
+        [
+          286.776,
+          296.211
         ]
       ]
     },
     {
       "cut_index": 1,
-      "length_world": 104.5721,
-      "length_cm": 3.4857,
+      "length_world": 61.0679,
+      "length_cm": 2.0356,
       "is_straight": false,
-      "num_vertices": 5,
+      "num_vertices": 3,
       "coordinates_world": [
         [
-          370.712,
-          218.213
+          255.811,
+          287.221
         ],
         [
-          358.407,
-          186.814
+          241.48,
+          319.888
         ],
         [
-          365.841,
-          159.735
-        ],
-        [
-          355.752,
-          178.319
-        ],
-        [
-          336.106,
-          169.292
+          257.203,
+          339.831
         ]
       ]
     }
